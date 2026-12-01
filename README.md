@@ -21,9 +21,32 @@ Edit `regmanager.json`:
 
 `Keys` accepts one or more keys (`HKLM`, `HKCU`, `HKCR`, `HKU`, `HKCC`, or the full hive names). All keys go into one file. A relative `OutputFile` is resolved from the folder that holds the config file.
 
-## Interactive editor
+## Main menu
 
 Double-click `RegManager.cmd`, or run `.\RegManager.ps1` with no arguments. The `.cmd` launcher works even where PowerShell's execution policy blocks scripts.
+
+```
+Reg-Manager
+  Working file: ...\registry\csi.reg
+  Key:          HKLM\SOFTWARE\WOW6432Node\Computer Systems, Inc\County Recorder System
+
+  1  Show available .reg files
+  2  Show installed printers
+  3  Show current registry key
+  4  Edit the working .reg file
+  5  Compare the working file with the registry
+  6  Apply the working file to the registry (Import)
+  Q  Quit
+```
+
+- **1** lists the `.reg` files in the `registry` folder, including backups, with the keys each one contains. Pick one by number to make it the working file for this session.
+- **2** lists the printers installed on this PC, with driver, port, default and share name.
+- **3** asks for a key and shows its live values and subkeys. You can type the key as `HKLM\...`, `HKEY_LOCAL_MACHINE\...` or `HKLM:\...`; press Enter to use the managed key. From there, open a subkey by number, go up with `..`, or press `S` to save the key to a new `.reg` file and optionally make it the working file.
+- **4** opens the editor below.
+
+## Interactive editor
+
+Open it from the main menu (option 4), or run `.\RegManager.ps1 Edit`.
 
 ```
 [HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Computer Systems, Inc\County Recorder System]

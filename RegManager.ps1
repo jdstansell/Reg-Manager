@@ -3,7 +3,9 @@
     Snapshot a registry area to a .reg file, edit the file, and apply it back to the registry.
 
 .DESCRIPTION
-    Edit        - (default) Interactive menu: browse values, pick installed printers / ports from
+    Menu        - (default) Main menu: list .reg files, show installed printers, read any
+                  registry key (and save it to a .reg file), edit, compare, import.
+    Edit        - Interactive editor: browse values, pick installed printers / ports from
                   a list, add or remove values, then optionally import and commit.
     Export      - Read the configured key(s) and write them to the .reg file (overwrites any edits).
     Watch       - Keep the .reg file in sync with live registry changes (Ctrl+C to stop).
@@ -36,8 +38,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Edit', 'Export', 'Watch', 'Status', 'Import', 'Show', 'Set', 'RemoveValue', 'RemoveKey')]
-    [string]$Action = 'Edit',
+    [ValidateSet('Menu', 'Edit', 'Export', 'Watch', 'Status', 'Import', 'Show', 'Set', 'RemoveValue', 'RemoveKey')]
+    [string]$Action = 'Menu',
 
     # Registry key(s) to manage, e.g. 'HKCU\Software\MyApp'.
     [string[]]$Key,
@@ -324,15 +326,18 @@ function New-Section([string]$P, [bool]$Delete) {
     [pscustomobject]@{ Path = $P; Delete = $Delete; Entries = (New-Object System.Collections.Generic.List[object]) }
 }
 
-# Parses the .reg file into sections: [Path], Delete ([-Path]), Entries (Name + raw Text).
+# Parses the working .reg file into sections: [Path], Delete ([-Path]), Entries (Name + raw Text).
 function Read-RegDocument {
     $text = Read-RegFile $file
     if ($null -eq $text) { throw "No saved file at $file. Run Export first." }
+    ConvertFrom-RegText $text $file
+}
 
+function ConvertFrom-RegText([string]$Text, [string]$Source) {
     $sections = New-Object System.Collections.Generic.List[object]
     $section = $null
     $continued = $null
-    foreach ($line in @($text -split "`r?`n" | Select-Object -Skip 1)) {
+    foreach ($line in @($Text -split "`r?`n" | Select-Object -Skip 1)) {
         if ($continued) {
             $continued.Text += "`r`n" + $line
             if (-not $line.EndsWith('\')) { $continued = $null }
@@ -344,7 +349,7 @@ function Read-RegDocument {
             $sections.Add($section)
             continue
         }
-        if (-not $section) { throw "Unexpected line before the first key in ${file}: $line" }
+        if (-not $section) { throw "Unexpected line before the first key in ${Source}: $line" }
 
         $entry = [pscustomobject]@{ Name = (Get-EntryName $line); Text = $line }
         $section.Entries.Add($entry)
@@ -768,6 +773,216 @@ function Invoke-InteractiveEdit {
     }
 }
 
+# ---------------------------------------------------------------- main menu
+
+# Folder the menu lists .reg files from and saves new ones to.
+$regDir = Split-Path -Parent $file
+
+# Compares the working file with the live registry. Returns $true when they match.
+function Show-Status {
+    $saved = Read-RegFile $file
+    if ($null -eq $saved) { Write-Host "No saved file at $file"; return $false }
+    $missing = @($keys | Where-Object { -not (Test-Path -LiteralPath "Registry::$_") })
+    if ($missing) {
+        Write-Host "Not in this machine's registry: $($missing -join ', '). Import would create it from the file."
+        return $false
+    }
+    $live = Get-RegSnapshot $keys
+    if ($live -ceq $saved) { Write-Host 'Registry matches the saved file.'; return $true }
+
+    $diff = Compare-Object ($saved -split "`r?`n") ($live -split "`r?`n") -CaseSensitive
+    foreach ($d in $diff) {
+        $label = if ($d.SideIndicator -eq '<=') { 'file only: ' } else { 'live only: ' }
+        Write-Host ($label + $d.InputObject)
+    }
+    $false
+}
+
+# Top-level keys in a parsed file (keys whose parent isn't also in the file).
+function Get-RootKeys($Sections) {
+    $paths = @($Sections | ForEach-Object { $_.Path })
+    @($paths | Where-Object {
+        $p = $_
+        -not ($paths | Where-Object { $_ -ine $p -and (Test-UnderPath $p $_) })
+    } | Select-Object -Unique)
+}
+
+# Makes another .reg file the one Edit / Compare / Import work on (for this session).
+function Set-WorkingFile([string]$NewFile) {
+    $roots = @(Get-RootKeys (ConvertFrom-RegText (Read-RegFile $NewFile) $NewFile))
+    if (-not $roots) { throw "$NewFile has no registry keys in it." }
+    $script:file = $NewFile
+    $script:keys = $roots
+    $script:managedRoots = $roots
+    Write-Host "Working file is now $NewFile" -ForegroundColor Green
+}
+
+function Show-RegFiles {
+    $files = @(Get-ChildItem -LiteralPath $regDir -Filter *.reg -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object { $_.DirectoryName -ne $regDir }, Name)
+    if (-not $files) { Write-Host "No .reg files in $regDir"; return }
+
+    Write-Host ''
+    Write-Host ".reg files in ${regDir}:" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $files.Count; $i++) {
+        $f = $files[$i]
+        $mark = if ($f.FullName -ieq $file) { '*' } else { ' ' }
+        $summary = try {
+            $sections = ConvertFrom-RegText (Read-RegFile $f.FullName) $f.FullName
+            $valueCount = @($sections | ForEach-Object { $_.Entries } | Where-Object { $null -ne $_.Name }).Count
+            "$((Get-RootKeys $sections) -join ', ')  ($($sections.Count) keys, $valueCount values)"
+        }
+        catch { '(could not be read)' }
+        $relative = $f.FullName.Substring($regDir.Length).TrimStart('\')
+        Write-Host ('  {0,3} {1} {2}  {3:yyyy-MM-dd HH:mm}' -f ($i + 1), $mark, $relative, $f.LastWriteTime)
+        Write-Host "          $summary" -ForegroundColor DarkGray
+    }
+    Write-Host '  (* = working file)' -ForegroundColor DarkGray
+
+    $answer = (Read-Host 'Number to make it the working file (Enter to go back)').Trim()
+    if ($answer -match '^\d+$' -and [long]$answer -ge 1 -and [long]$answer -le $files.Count) {
+        Set-WorkingFile $files[[int]$answer - 1].FullName
+    }
+    elseif ($answer) { Write-Warning "There is no file $answer." }
+}
+
+function Show-Printers {
+    $printers = @(Get-CimInstance Win32_Printer | Sort-Object Name)
+    if (-not $printers) { Write-Host 'No printers are installed.'; return }
+    Write-Host ''
+    Write-Host 'Installed printers:' -ForegroundColor Cyan
+    $printers | Select-Object Name,
+        @{ n = 'Driver'; e = { $_.DriverName } },
+        @{ n = 'Port'; e = { if ($_.PortName.Length -gt 40) { $_.PortName.Substring(0, 37) + '...' } else { $_.PortName } } },
+        @{ n = 'Default'; e = { if ($_.Default) { 'Yes' } else { '' } } },
+        @{ n = 'Shared'; e = { if ($_.Shared) { $_.ShareName } else { '' } } } |
+        Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+}
+
+# Accepts HKLM\..., HKEY_LOCAL_MACHINE\..., HKLM:\... or Registry::... forms.
+function ConvertTo-RegKeyPath([string]$P) {
+    $P = $P.Trim().Trim('"') -replace '^(Microsoft\.PowerShell\.Core\\)?Registry::', ''
+    $P = $P -replace '^(HK[A-Z_]+):\\?', '$1\'
+    ConvertTo-FullRegPath $P
+}
+
+function Format-LiveValue($Key, [string]$ValueName) {
+    $kind = $Key.GetValueKind($ValueName)
+    $v = $Key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $display = switch ($kind.ToString()) {
+        { $_ -in 'String', 'ExpandString' } { '"' + $v + '"' }
+        'DWord' {
+            $u = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$v), 0)
+            if ($v -lt 0) { "$v (0x$($u.ToString('x8')))" } else { "$v (0x$($u.ToString('x')))" }
+        }
+        'QWord' { "$v" }
+        'MultiString' { if ($v) { ($v | ForEach-Object { '"' + $_ + '"' }) -join ' | ' } else { '(empty)' } }
+        default {
+            if ($v -is [byte[]]) {
+                $shown = @($v | Select-Object -First 16 | ForEach-Object { $_.ToString('x2') }) -join ','
+                if ($v.Count -gt 16) { "$shown,... ($($v.Count) bytes)" } elseif ($shown) { $shown } else { '(empty)' }
+            }
+            else { "$v" }
+        }
+    }
+    [pscustomobject]@{ Type = $kind.ToString(); Display = $display }
+}
+
+# Saves a live key (with its subkeys) to a new .reg file in the registry folder.
+function Save-KeyToFile([string]$KeyPath) {
+    $suggested = (($KeyPath -split '\\')[-1] -replace '[\\/:*?"<>|]', '_') + '.reg'
+    $name = (Read-Host "File name in $regDir (Enter for $suggested)").Trim()
+    if (-not $name) { $name = $suggested }
+    if (-not $name.EndsWith('.reg', [StringComparison]::OrdinalIgnoreCase)) { $name += '.reg' }
+    $target = Join-Path $regDir $name
+    if ((Test-Path -LiteralPath $target) -and (Read-Host "$name already exists. Overwrite? [y/N]") -notmatch '^y') { return }
+
+    Write-RegFile $target (Get-RegSnapshot @($KeyPath))
+    Write-Host "Saved $KeyPath to $target" -ForegroundColor Green
+    if ((Read-Host 'Make it the working file? [Y/n]') -notmatch '^n') { Set-WorkingFile $target }
+}
+
+# Reads a key from this PC's registry; lets you open subkeys and save the key to a .reg file.
+function Show-LiveKey {
+    $default = ConvertTo-FullRegPath $keys[0]
+    $answer = (Read-Host "Registry key to read (Enter for $default)").Trim()
+    $keyPath = if ($answer) { ConvertTo-RegKeyPath $answer } else { $default }
+    if (-not $keyPath) { throw "'$answer' doesn't start with a hive such as HKLM, HKCU or HKEY_LOCAL_MACHINE." }
+
+    while ($true) {
+        try { $key = Open-RegKey $keyPath }
+        catch { Write-Warning $_.Exception.Message; return }
+        try {
+            $valueNames = @($key.GetValueNames())
+            $subkeys = @($key.GetSubKeyNames() | Sort-Object)
+
+            Write-Host ''
+            Write-Host "[$keyPath]" -ForegroundColor Cyan
+            if (-not $valueNames) { Write-Host '  (no values)' }
+            $width = ($valueNames | ForEach-Object { (Get-ValueLabel $_).Length } | Measure-Object -Maximum).Maximum
+            foreach ($n in $valueNames) {
+                $info = Format-LiveValue $key $n
+                Write-Host ('  {0}  {1,-12} {2}' -f (Get-ValueLabel $n).PadRight($width), $info.Type, $info.Display)
+            }
+            if ($subkeys) {
+                Write-Host ''
+                Write-Host '  Subkeys:'
+                for ($i = 0; $i -lt $subkeys.Count; $i++) { Write-Host ('  {0,3}  {1}' -f ($i + 1), $subkeys[$i]) }
+            }
+        }
+        finally { $key.Dispose() }
+
+        Write-Host ''
+        Write-Host '  <number> open subkey   .. parent key   S save to a .reg file   Enter back' -ForegroundColor DarkGray
+        $choice = (Read-Host 'Choose').Trim()
+        if ($choice -eq '') { return }
+        elseif ($choice -match '^\d+$' -and [long]$choice -ge 1 -and [long]$choice -le $subkeys.Count) {
+            $keyPath = "$keyPath\$($subkeys[[int]$choice - 1])"
+        }
+        elseif ($choice -eq '..') {
+            if ($keyPath.Contains('\')) { $keyPath = $keyPath.Substring(0, $keyPath.LastIndexOf('\')) }
+        }
+        elseif ($choice -match '^s$') { Save-KeyToFile $keyPath }
+        else { Write-Warning "Unknown choice '$choice'." }
+    }
+}
+
+function Show-MainMenu {
+    while ($true) {
+        Write-Host ''
+        Write-Host 'Reg-Manager' -ForegroundColor Cyan
+        Write-Host "  Working file: $file" -ForegroundColor DarkGray
+        Write-Host "  Key:          $($keys -join ', ')" -ForegroundColor DarkGray
+        Write-Host ''
+        Write-Host '  1  Show available .reg files'
+        Write-Host '  2  Show installed printers'
+        Write-Host '  3  Show current registry key'
+        Write-Host '  4  Edit the working .reg file'
+        Write-Host '  5  Compare the working file with the registry'
+        Write-Host '  6  Apply the working file to the registry (Import)'
+        Write-Host '  Q  Quit'
+        $choice = (Read-Host 'Choose').Trim()
+        try {
+            switch -Regex ($choice) {
+                '^1$' { Show-RegFiles }
+                '^2$' { Show-Printers }
+                '^3$' { Show-LiveKey }
+                '^4$' { Invoke-InteractiveEdit }
+                '^5$' { [void](Show-Status) }
+                '^6$' {
+                    if ((Read-Host "Write $(Split-Path -Leaf $file) into this PC's registry? [y/N]") -match '^y') { Invoke-Import }
+                }
+                '^q$' { return }
+                '^$' { }
+                default { Write-Warning "Unknown choice '$choice'." }
+            }
+        }
+        catch {
+            Write-Warning $_.Exception.Message
+        }
+    }
+}
+
 # ---------------------------------------------------------------- actions
 
 $nameGiven = $PSBoundParameters.ContainsKey('Name')
@@ -784,6 +999,10 @@ function Save-Edit($Sections, [string]$Description) {
 }
 
 switch ($Action) {
+    'Menu' {
+        Show-MainMenu
+    }
+
     'Edit' {
         Invoke-InteractiveEdit
     }
@@ -797,22 +1016,7 @@ switch ($Action) {
     }
 
     'Status' {
-        $saved = Read-RegFile $file
-        if ($null -eq $saved) { Write-Host "No saved file at $file"; exit 1 }
-        $missing = @($keys | Where-Object { -not (Test-Path -LiteralPath "Registry::$_") })
-        if ($missing) {
-            Write-Host "Not in this machine's registry: $($missing -join ', '). Import would create it from the file."
-            exit 1
-        }
-        $live = Get-RegSnapshot $keys
-        if ($live -ceq $saved) { Write-Host 'Registry matches the saved file.'; exit 0 }
-
-        $diff = Compare-Object ($saved -split "`r?`n") ($live -split "`r?`n") -CaseSensitive
-        foreach ($d in $diff) {
-            $label = if ($d.SideIndicator -eq '<=') { 'file only: ' } else { 'live only: ' }
-            Write-Host ($label + $d.InputObject)
-        }
-        exit 1
+        if (Show-Status) { exit 0 } else { exit 1 }
     }
 
     'Import' {
