@@ -1,0 +1,7 @@
+{
+    "Keys": [
+        "HKCU\\Software\\YourApp"
+    ],
+    "OutputFile": "registry\\snapshot.reg",
+    "DebounceMs": 1000
+}

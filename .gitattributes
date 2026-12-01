@@ -1,0 +1,3 @@
+# .reg files are UTF-16LE on disk (what reg.exe/regedit expect) but stored as UTF-8 in git,
+# so diffs and pull requests show readable text.
+*.reg text working-tree-encoding=UTF-16LE-BOM eol=CRLF
