@@ -847,16 +847,48 @@ function Show-RegFiles {
 }
 
 function Show-Printers {
-    $printers = @(Get-CimInstance Win32_Printer | Sort-Object Name)
+    $printers = @(Get-CimInstance Win32_Printer | Sort-Object Name | ForEach-Object {
+        [pscustomobject]@{
+            Computer = $env:COMPUTERNAME
+            Name     = $_.Name
+            Driver   = $_.DriverName
+            Port     = $_.PortName
+            Default  = if ($_.Default) { 'Yes' } else { '' }
+            Shared   = if ($_.Shared) { $_.ShareName } else { '' }
+        }
+    })
     if (-not $printers) { Write-Host 'No printers are installed.'; return }
+
     Write-Host ''
     Write-Host 'Installed printers:' -ForegroundColor Cyan
-    $printers | Select-Object Name,
-        @{ n = 'Driver'; e = { $_.DriverName } },
-        @{ n = 'Port'; e = { if ($_.PortName.Length -gt 40) { $_.PortName.Substring(0, 37) + '...' } else { $_.PortName } } },
-        @{ n = 'Default'; e = { if ($_.Default) { 'Yes' } else { '' } } },
-        @{ n = 'Shared'; e = { if ($_.Shared) { $_.ShareName } else { '' } } } |
+    $printers | Select-Object Name, Driver,
+        @{ n = 'Port'; e = { if ($_.Port.Length -gt 40) { $_.Port.Substring(0, 37) + '...' } else { $_.Port } } },
+        Default, Shared |
         Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+
+    Write-Host '  S save to a file   Enter back' -ForegroundColor DarkGray
+    if ((Read-Host 'Choose').Trim() -match '^s$') { Save-PrinterList $printers }
+}
+
+# Saves the printer list as .csv (opens in Excel) or, with a .txt name, as a plain table.
+function Save-PrinterList($Printers) {
+    $reportDir = Join-Path $scriptDir 'reports'
+    $suggested = Join-Path $reportDir ('printers-{0}-{1}.csv' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmm'))
+    $target = (Read-Host "Save to (.csv or .txt; Enter for $suggested)").Trim().Trim('"')
+    if (-not $target) { $target = $suggested }
+    if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $reportDir $target }
+    if (-not [IO.Path]::GetExtension($target)) { $target += '.csv' }
+    if ((Test-Path -LiteralPath $target) -and (Read-Host "$target already exists. Overwrite? [y/N]") -notmatch '^y') { return }
+
+    $dir = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    if ([IO.Path]::GetExtension($target) -ieq '.txt') {
+        $Printers | Format-Table -AutoSize | Out-String -Width 400 | Set-Content -LiteralPath $target -Encoding UTF8
+    }
+    else {
+        $Printers | Export-Csv -LiteralPath $target -NoTypeInformation -Encoding UTF8
+    }
+    Write-Host "Saved $($Printers.Count) printer(s) to $target" -ForegroundColor Green
 }
 
 # Accepts HKLM\..., HKEY_LOCAL_MACHINE\..., HKLM:\... or Registry::... forms.
