@@ -1,7 +1,7 @@
-{
+﻿{
     "Keys": [
-        "HKCU\\Software\\YourApp"
+        "HKLM\\SOFTWARE\\WOW6432Node\\Computer Systems, Inc\\County Recorder System"
     ],
-    "OutputFile": "registry\\snapshot.reg",
+    "OutputFile": "registry\\csi.reg",
     "DebounceMs": 1000
 }

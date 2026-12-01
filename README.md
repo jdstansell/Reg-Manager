@@ -33,6 +33,37 @@ Edit `regmanager.json`:
 
 `-Key` and `-OutFile` override the config. `-ConfigPath` selects a different config file.
 
+## Editing the saved file
+
+These commands change only the `.reg` file. The registry stays as it is until you run `Import`, so you can review the diff, commit or push first.
+
+`-Path` is either a full key path or a path relative to the first key in `Keys`. If you leave it out, the first key is used.
+
+```powershell
+.\RegManager.ps1 Show                                    # print the saved key and its subkeys
+.\RegManager.ps1 Show -Path Settings
+
+.\RegManager.ps1 Set -Name Theme -Value Dark             # String (or keeps the existing value's type)
+.\RegManager.ps1 Set -Path Settings -Name Timeout -Value 30 -Type DWord
+.\RegManager.ps1 Set -Name Mask -Value 0xFF -Type DWord
+.\RegManager.ps1 Set -Name Servers -Value alpha,beta -Type MultiString
+.\RegManager.ps1 Set -Name Data -Value 01,ff,a0 -Type Binary
+.\RegManager.ps1 Set -Name '' -Value 'x'                 # the (Default) value
+
+.\RegManager.ps1 RemoveValue -Path Settings -Name Old    # writes "Old"=-
+.\RegManager.ps1 RemoveKey -Path Settings\Legacy         # writes [-...\Legacy]
+
+.\RegManager.ps1 Status                                  # review pending changes
+.\RegManager.ps1 Import                                  # apply them
+```
+
+Types: `String`, `ExpandString`, `MultiString`, `DWord`, `QWord`, `Binary`. Add `-Commit` / `-Push` to any edit to commit it with a message that describes the change.
+
+- Edits can only target keys inside `Keys`.
+- Edited values are written in exactly the format `reg export` uses, so applying and re-exporting doesn't produce diff noise.
+- After `Import`, the file is refreshed from the registry, and the deletion markers drop out once they have been applied.
+- `Watch` never overwrites a file that has edits you haven't imported yet. It warns instead. `Export` always overwrites, so use it to throw away edits.
+
 ## Notes
 
 - `HKLM` keys need an elevated PowerShell to import (and sometimes to export).

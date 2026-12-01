@@ -1,26 +1,38 @@
 <#
 .SYNOPSIS
-    Snapshot a registry area to a .reg file, keep the file in sync with live changes, and push it back.
+    Snapshot a registry area to a .reg file, edit the file, and apply it back to the registry.
 
 .DESCRIPTION
-    Export  - Read the configured key(s) and write them to the .reg file.
-    Watch   - Export once, then rewrite the .reg file every time the key(s) change (Ctrl+C to stop).
-    Status  - Compare the live registry with the saved .reg file and show the differences.
-    Import  - Apply the saved .reg file to the registry (the current state is backed up first).
+    Export      - Read the configured key(s) and write them to the .reg file (overwrites any edits).
+    Watch       - Keep the .reg file in sync with live registry changes (Ctrl+C to stop).
+                  Never overwrites edits that haven't been imported yet.
+    Status      - Compare the live registry with the saved .reg file and show the differences.
+    Import      - Apply the saved .reg file to the registry (the current state is backed up first),
+                  then refresh the file from the registry.
+
+    Edits to the .reg file only (nothing touches the registry until Import):
+    Show        - Print a key (and its subkeys) as saved in the file.
+    Set         - Add or change a value.
+    RemoveValue - Mark a value for deletion.
+    RemoveKey   - Mark a key and all its subkeys for deletion.
 
     Settings come from regmanager.json; -Key / -OutFile override it.
 
 .EXAMPLE
     .\RegManager.ps1 Export
 .EXAMPLE
-    .\RegManager.ps1 Watch -Commit -Push
+    .\RegManager.ps1 Set -Path Settings -Name Timeout -Value 30 -Type DWord
 .EXAMPLE
-    .\RegManager.ps1 Import -OutFile .\registry\other.reg
+    .\RegManager.ps1 Set -Path 'HKCU\Software\MyApp' -Name Servers -Value alpha,beta -Type MultiString
+.EXAMPLE
+    .\RegManager.ps1 RemoveKey -Path Settings\Old -Commit -Push
+.EXAMPLE
+    .\RegManager.ps1 Import
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('Export', 'Watch', 'Status', 'Import')]
+    [ValidateSet('Export', 'Watch', 'Status', 'Import', 'Show', 'Set', 'RemoveValue', 'RemoveKey')]
     [string]$Action,
 
     # Registry key(s) to manage, e.g. 'HKCU\Software\MyApp'.
@@ -32,7 +44,22 @@ param(
     # Defaults to regmanager.json next to this script.
     [string]$ConfigPath,
 
-    # Git-commit the .reg file after it changes (Export / Watch).
+    # Key to show/edit: a full path ('HKCU\Software\MyApp\Sub') or a path relative to the
+    # first managed key ('Sub'). Defaults to the first managed key.
+    [string]$Path,
+
+    # Value name to set/remove. Use '' or '@' for the key's (Default) value.
+    [string]$Name,
+
+    # Data to set. Several strings for MultiString; decimal or 0x-hex for DWord/QWord;
+    # hex bytes ('01,ff,a0' or '01ffa0') for Binary.
+    [string[]]$Value,
+
+    # Value type. Defaults to the existing value's type, or String for a new value.
+    [ValidateSet('String', 'ExpandString', 'MultiString', 'DWord', 'QWord', 'Binary')]
+    [string]$Type,
+
+    # Git-commit the .reg file after it changes.
     [switch]$Commit,
 
     # Git-push after committing (implies -Commit).
@@ -71,7 +98,7 @@ $file = [IO.Path]::GetFullPath($file)
 if (-not $PSBoundParameters.ContainsKey('DebounceMs')) { $DebounceMs = [int]$config.DebounceMs }
 if ($Push) { $Commit = $true }
 
-# ---------------------------------------------------------------- helpers
+# ---------------------------------------------------------------- registry helpers
 
 $hives = @{
     'HKLM' = 'LocalMachine'; 'HKEY_LOCAL_MACHINE' = 'LocalMachine'
@@ -79,6 +106,12 @@ $hives = @{
     'HKCR' = 'ClassesRoot';  'HKEY_CLASSES_ROOT'  = 'ClassesRoot'
     'HKU'  = 'Users';        'HKEY_USERS'         = 'Users'
     'HKCC' = 'CurrentConfig'; 'HKEY_CURRENT_CONFIG' = 'CurrentConfig'
+}
+
+# Hive names as they appear inside .reg files.
+$longHives = @{
+    'HKLM' = 'HKEY_LOCAL_MACHINE'; 'HKCU' = 'HKEY_CURRENT_USER'; 'HKCR' = 'HKEY_CLASSES_ROOT'
+    'HKU'  = 'HKEY_USERS';         'HKCC' = 'HKEY_CURRENT_CONFIG'
 }
 
 function Open-RegKey([string]$Path) {
@@ -129,15 +162,9 @@ function Write-RegFile([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, [Text.Encoding]::Unicode)
 }
 
-# Exports the keys and rewrites the file only if the content changed. Returns $true on change.
-function Save-Snapshot {
-    $text = Get-RegSnapshot $keys
-    if ($text -ceq (Read-RegFile $file)) { return $false }
-    Write-RegFile $file $text
-    $true
-}
+# ---------------------------------------------------------------- git
 
-function Invoke-GitSync {
+function Invoke-GitSync([string]$Message = "Registry snapshot $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')") {
     $dir = Split-Path -Parent $file
     $root = git -C $dir rev-parse --show-toplevel 2>$null
     if ($LASTEXITCODE -ne 0) { Write-Warning "$file is not inside a git repository; skipping commit."; return }
@@ -146,9 +173,9 @@ function Invoke-GitSync {
     git -C $root diff --cached --quiet -- $file
     if ($LASTEXITCODE -eq 0) { return }
 
-    git -C $root commit --quiet -m "Registry snapshot $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -- $file
+    git -C $root commit --quiet -m $Message -- $file
     if ($LASTEXITCODE -ne 0) { Write-Warning 'git commit failed.'; return }
-    Write-Host 'Committed snapshot.'
+    Write-Host 'Committed.'
 
     if ($Push) {
         git -C $root push --quiet
@@ -156,14 +183,32 @@ function Invoke-GitSync {
     }
 }
 
-function Update-Snapshot {
-    if (Save-Snapshot) {
-        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Saved $file"
-        if ($Commit) { Invoke-GitSync }
+# ---------------------------------------------------------------- snapshot / watch
+
+# Text Watch last saw in the file; anything else on disk is an edit that hasn't been imported.
+$script:lastSynced = $null
+
+# Exports the registry to the file if it changed. With -Protect (Watch), a file holding
+# un-imported edits is left alone.
+function Update-Snapshot([switch]$Protect) {
+    $stamp = Get-Date -Format 'HH:mm:ss'
+    $live = Get-RegSnapshot $keys
+    $disk = Read-RegFile $file
+
+    if ($live -ceq $disk) {
+        $script:lastSynced = $disk
+        Write-Host "[$stamp] No changes."
+        return
     }
-    else {
-        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] No changes."
+    if ($Protect -and $null -ne $disk -and $disk -cne $script:lastSynced) {
+        Write-Warning "[$stamp] $file has edits that haven't been imported; not overwriting. Run Import to apply them or Export to discard them."
+        return
     }
+
+    Write-RegFile $file $live
+    $script:lastSynced = $live
+    Write-Host "[$stamp] Saved $file"
+    if ($Commit) { Invoke-GitSync }
 }
 
 function Watch-Registry {
@@ -191,7 +236,7 @@ public static extern int RegNotifyChangeKeyValue(
 
     try {
         foreach ($w in $watchers) { & $arm $w }
-        Update-Snapshot
+        Update-Snapshot -Protect
         Write-Host "Watching $($keys -join ', ') - press Ctrl+C to stop."
 
         while ($true) {
@@ -209,12 +254,219 @@ public static extern int RegNotifyChangeKeyValue(
                 }
             } while ($more)
 
-            Update-Snapshot
+            Update-Snapshot -Protect
         }
     }
     finally {
         foreach ($w in $watchers) { $w.Key.Dispose(); $w.Event.Dispose() }
     }
+}
+
+# ---------------------------------------------------------------- .reg file editing
+
+# 'HKCU\Software\X' -> 'HKEY_CURRENT_USER\Software\X'; $null if it doesn't start with a hive.
+function ConvertTo-FullRegPath([string]$P) {
+    $hive, $rest = $P.Trim().Trim('\') -split '\\', 2
+    $h = $hive.ToUpperInvariant()
+    if ($longHives.ContainsKey($h)) { $h = $longHives[$h] }
+    elseif ($longHives.Values -notcontains $h) { return $null }
+    if ($rest) { "$h\$rest" } else { $h }
+}
+
+function Test-UnderPath([string]$P, [string]$Root) {
+    $P -ieq $Root -or $P.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+$managedRoots = @($keys | ForEach-Object { ConvertTo-FullRegPath $_ })
+
+# Resolves -Path to a full key path inside one of the managed keys.
+function Resolve-EditPath([string]$P) {
+    $full = if (-not $P) { $managedRoots[0] } else { ConvertTo-FullRegPath $P }
+    if (-not $full) { $full = "$($managedRoots[0])\$($P.Trim().Trim('\'))" }
+    if (-not ($managedRoots | Where-Object { Test-UnderPath $full $_ })) {
+        throw "'$full' is outside the managed key(s): $($managedRoots -join ', ')"
+    }
+    $full
+}
+
+# Value name of a .reg entry line: '' for '@=', $null if the line isn't a value.
+function Get-EntryName([string]$Line) {
+    if ($Line.StartsWith('@=')) { return '' }
+    if ($Line -match '^"((?:[^"\\]|\\.)*)"=') { return ($Matches[1] -replace '\\(.)', '$1') }
+    $null
+}
+
+function Get-EntryType([string]$Text) {
+    $data = $Text -replace '^(?:@|"(?:[^"\\]|\\.)*")=', ''
+    if ($data -match '^"') { return 'String' }
+    if ($data -match '^dword:') { return 'DWord' }
+    if ($data -match '^hex\(2\):') { return 'ExpandString' }
+    if ($data -match '^hex\(7\):') { return 'MultiString' }
+    if ($data -match '^hex\(b\):') { return 'QWord' }
+    if ($data -match '^hex:') { return 'Binary' }
+    $null
+}
+
+function New-Section([string]$P, [bool]$Delete) {
+    [pscustomobject]@{ Path = $P; Delete = $Delete; Entries = (New-Object System.Collections.Generic.List[object]) }
+}
+
+# Parses the .reg file into sections: [Path], Delete ([-Path]), Entries (Name + raw Text).
+function Read-RegDocument {
+    $text = Read-RegFile $file
+    if ($null -eq $text) { throw "No saved file at $file. Run Export first." }
+
+    $sections = New-Object System.Collections.Generic.List[object]
+    $section = $null
+    $continued = $null
+    foreach ($line in @($text -split "`r?`n" | Select-Object -Skip 1)) {
+        if ($continued) {
+            $continued.Text += "`r`n" + $line
+            if (-not $line.EndsWith('\')) { $continued = $null }
+            continue
+        }
+        if ($line -eq '') { continue }
+        if ($line -match '^\[(-?)(.+)\]$') {
+            $section = New-Section $Matches[2] ($Matches[1] -eq '-')
+            $sections.Add($section)
+            continue
+        }
+        if (-not $section) { throw "Unexpected line before the first key in ${file}: $line" }
+
+        $entry = [pscustomobject]@{ Name = (Get-EntryName $line); Text = $line }
+        $section.Entries.Add($entry)
+        # Long hex values continue onto the next line after a trailing backslash.
+        if ($null -ne $entry.Name -and $line.EndsWith('\')) { $continued = $entry }
+    }
+    , $sections
+}
+
+function Write-RegDocument($Sections) {
+    $parts = foreach ($s in $Sections) {
+        $head = '[' + $(if ($s.Delete) { '-' } else { '' }) + $s.Path + ']'
+        (@($head) + @($s.Entries | ForEach-Object { $_.Text })) -join "`r`n"
+    }
+    Write-RegFile $file ("Windows Registry Editor Version 5.00`r`n`r`n" + ($parts -join "`r`n`r`n") + "`r`n")
+}
+
+# Orders keys the way reg export does: parents before children, siblings by name.
+function Compare-RegPath([string]$A, [string]$B) {
+    $x = $A -split '\\'; $y = $B -split '\\'
+    for ($i = 0; $i -lt [Math]::Min($x.Count, $y.Count); $i++) {
+        $c = [string]::Compare($x[$i], $y[$i], [StringComparison]::OrdinalIgnoreCase)
+        if ($c -ne 0) { return $c }
+    }
+    $x.Count - $y.Count
+}
+
+function Add-Section($Sections, [string]$P, [bool]$Delete) {
+    $s = New-Section $P $Delete
+    $i = 0
+    # Equal paths sort after the existing one, so [-Key] stays ahead of a re-created [Key].
+    while ($i -lt $Sections.Count -and (Compare-RegPath $Sections[$i].Path $P) -le 0) { $i++ }
+    $Sections.Insert($i, $s)
+    $s
+}
+
+function Find-ValueSection($Sections, [string]$P) {
+    foreach ($s in $Sections) { if (-not $s.Delete -and $s.Path -ieq $P) { return $s } }
+    $null
+}
+
+# The section holding values for a key, created if needed. Missing parent keys get empty
+# sections too, as reg export lists every key.
+function Get-ValueSection($Sections, [string]$P) {
+    $existing = Find-ValueSection $Sections $P
+    if ($existing) { return $existing }
+
+    $root = $managedRoots | Where-Object { Test-UnderPath $P $_ } | Select-Object -First 1
+    $parts = $P.Substring($root.Length).Trim('\') -split '\\' | Where-Object { $_ }
+    $parent = $root
+    foreach ($part in @($parts | Select-Object -SkipLast 1)) {
+        $parent = "$parent\$part"
+        if (-not (Find-ValueSection $Sections $parent)) { [void](Add-Section $Sections $parent $false) }
+    }
+    Add-Section $Sections $P $false
+}
+
+function Find-Entry($Section, [string]$ValueName) {
+    for ($i = 0; $i -lt $Section.Entries.Count; $i++) {
+        $n = $Section.Entries[$i].Name
+        if ($null -ne $n -and $n -ieq $ValueName) { return $i }
+    }
+    -1
+}
+
+function Format-RegName([string]$ValueName) {
+    if ($ValueName -eq '') { '@' } else { '"' + ($ValueName -replace '([\\"])', '\$1') + '"' }
+}
+
+# Hex data wrapped exactly as reg export does it, so later exports don't produce diff noise.
+function Format-RegHex([string]$Prefix, [byte[]]$Bytes) {
+    $sb = New-Object System.Text.StringBuilder $Prefix
+    $lineLength = $Prefix.Length
+    for ($i = 0; $i -lt $Bytes.Count; $i++) {
+        [void]$sb.Append($Bytes[$i].ToString('x2'))
+        $lineLength += 2
+        if ($i -lt $Bytes.Count - 1) {
+            [void]$sb.Append(',')
+            $lineLength++
+            if ($lineLength -ge 77) { [void]$sb.Append("\`r`n  "); $lineLength = 2 }
+        }
+    }
+    $sb.ToString()
+}
+
+function ConvertTo-Number([string[]]$Data, [int]$Bits) {
+    $s = ($Data -join '').Trim()
+    $style = [Globalization.NumberStyles]::Integer
+    if ($s -match '^0x([0-9a-f]+)$') { $s = $Matches[1]; $style = [Globalization.NumberStyles]::HexNumber }
+    try {
+        if ($Bits -eq 32) { [uint32]::Parse($s, $style) } else { [uint64]::Parse($s, $style) }
+    }
+    catch {
+        throw "'$($Data -join '')' is not a valid $Bits-bit number (use decimal or 0x hex)."
+    }
+}
+
+function ConvertTo-Bytes([string[]]$Data) {
+    $tokens = @(($Data -join ',') -split '[\s,]+' | Where-Object { $_ })
+    if ($tokens.Count -eq 1 -and $tokens[0].Length -gt 2) {
+        $t = $tokens[0]
+        if ($t.Length % 2) { throw "Binary value '$t' has an odd number of hex digits." }
+        $tokens = for ($i = 0; $i -lt $t.Length; $i += 2) { $t.Substring($i, 2) }
+    }
+    try {
+        , [byte[]]@($tokens | ForEach-Object { [Convert]::ToByte($_, 16) })
+    }
+    catch {
+        throw "Binary value must be hex bytes, e.g. 01,ff,a0 or 01ffa0."
+    }
+}
+
+function Format-RegEntry([string]$ValueName, [string]$ValueType, [string[]]$Data) {
+    $prefix = (Format-RegName $ValueName) + '='
+    switch ($ValueType) {
+        'String'       { $prefix + '"' + (($Data -join '') -replace '([\\"])', '\$1') + '"' }
+        'DWord'        { $prefix + 'dword:' + (ConvertTo-Number $Data 32).ToString('x8') }
+        'QWord'        { Format-RegHex ($prefix + 'hex(b):') ([BitConverter]::GetBytes([uint64](ConvertTo-Number $Data 64))) }
+        'ExpandString' { Format-RegHex ($prefix + 'hex(2):') ([Text.Encoding]::Unicode.GetBytes(($Data -join '') + "`0")) }
+        'MultiString'  { Format-RegHex ($prefix + 'hex(7):') ([Text.Encoding]::Unicode.GetBytes((($Data | ForEach-Object { "$_`0" }) -join '') + "`0")) }
+        'Binary'       { Format-RegHex ($prefix + 'hex:') (ConvertTo-Bytes $Data) }
+    }
+}
+
+$nameGiven = $PSBoundParameters.ContainsKey('Name')
+
+function Get-ValueNameParam {
+    if (-not $nameGiven) { throw "-Name is required for $Action. Use -Name '' for the (Default) value." }
+    if ($Name -eq '@' -or $Name -ieq '(Default)') { '' } else { $Name }
+}
+
+function Save-Edit($Sections, [string]$Description) {
+    Write-RegDocument $Sections
+    Write-Host "$Description (in $file; run Import to apply)"
+    if ($Commit) { Invoke-GitSync $Description }
 }
 
 # ---------------------------------------------------------------- actions
@@ -231,6 +483,11 @@ switch ($Action) {
     'Status' {
         $saved = Read-RegFile $file
         if ($null -eq $saved) { Write-Host "No saved file at $file"; exit 1 }
+        $missing = @($keys | Where-Object { -not (Test-Path -LiteralPath "Registry::$_") })
+        if ($missing) {
+            Write-Host "Not in this machine's registry: $($missing -join ', '). Import would create it from the file."
+            exit 1
+        }
         $live = Get-RegSnapshot $keys
         if ($live -ceq $saved) { Write-Host 'Registry matches the saved file.'; exit 0 }
 
@@ -258,5 +515,71 @@ switch ($Action) {
         $r = Invoke-Reg import $file
         if ($r.ExitCode -ne 0) { throw "reg import failed: $($r.Output)" }
         Write-Host "Imported $file"
+
+        # The file now mirrors the registry again (deletion markers drop out).
+        Update-Snapshot
+    }
+
+    'Show' {
+        $target = Resolve-EditPath $Path
+        $found = $false
+        foreach ($s in (Read-RegDocument)) {
+            if (-not (Test-UnderPath $s.Path $target)) { continue }
+            $found = $true
+            Write-Host ('[' + $(if ($s.Delete) { '-' } else { '' }) + $s.Path + ']')
+            foreach ($e in $s.Entries) { Write-Host $e.Text }
+            Write-Host ''
+        }
+        if (-not $found) { Write-Host "$target is not in $file" }
+    }
+
+    'Set' {
+        $target = Resolve-EditPath $Path
+        $valueName = Get-ValueNameParam
+        if (-not $PSBoundParameters.ContainsKey('Value')) { throw '-Value is required for Set.' }
+
+        $sections = Read-RegDocument
+        $section = Get-ValueSection $sections $target
+        $index = Find-Entry $section $valueName
+
+        $valueType = if ($Type) { $Type }
+                     elseif ($index -ge 0 -and (Get-EntryType $section.Entries[$index].Text)) { Get-EntryType $section.Entries[$index].Text }
+                     else { 'String' }
+        if ($Value.Count -gt 1 -and $valueType -notin 'MultiString', 'Binary') {
+            throw "Only MultiString and Binary values take several -Value items (type is $valueType)."
+        }
+
+        $entry = [pscustomobject]@{ Name = $valueName; Text = (Format-RegEntry $valueName $valueType $Value) }
+        if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
+
+        $label = if ($valueName -eq '') { '(Default)' } else { $valueName }
+        Save-Edit $sections "Set $target\$label ($valueType) = $($Value -join ', ')"
+    }
+
+    'RemoveValue' {
+        $target = Resolve-EditPath $Path
+        $valueName = Get-ValueNameParam
+
+        $sections = Read-RegDocument
+        $section = Get-ValueSection $sections $target
+        $index = Find-Entry $section $valueName
+        $entry = [pscustomobject]@{ Name = $valueName; Text = (Format-RegName $valueName) + '=-' }
+        if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
+
+        $label = if ($valueName -eq '') { '(Default)' } else { $valueName }
+        Save-Edit $sections "Remove value $target\$label"
+    }
+
+    'RemoveKey' {
+        $target = Resolve-EditPath $Path
+        if ($managedRoots -contains $target) {
+            throw "$target is a managed root key. Remove it from 'Keys' in the config instead."
+        }
+
+        $sections = Read-RegDocument
+        foreach ($s in @($sections | Where-Object { Test-UnderPath $_.Path $target })) { [void]$sections.Remove($s) }
+        [void](Add-Section $sections $target $true)
+
+        Save-Edit $sections "Remove key $target"
     }
 }
