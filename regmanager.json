@@ -1,7 +1,15 @@
-﻿{
+{
     "Keys": [
         "HKLM\\SOFTWARE\\WOW6432Node\\Computer Systems, Inc\\County Recorder System"
     ],
     "OutputFile": "registry\\csi.reg",
-    "DebounceMs": 1000
+    "DebounceMs": 1000,
+    "Pickers": {
+        "*PrinterType": "PrinterTypes",
+        "*Printer": "Printers",
+        "*Port": "SerialPorts"
+    },
+    "Lists": {
+        "PrinterTypes": []
+    }
 }

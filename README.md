@@ -37,11 +37,23 @@ Double-click `RegManager.cmd`, or run `.\RegManager.ps1` with no arguments. The 
 - Other values prompt for text or a number. Numbers accept decimal, `-1` or `0x` hex. Press Enter to keep the current value, or type `~` to clear it.
 - Each change is saved to the `.reg` file straight away. When you quit, it asks whether to Import into this PC's registry and whether to commit and push.
 
-Which values get a list comes from `Pickers` in `regmanager.json`. Patterns are matched in order and the first match wins:
+Which values get a list comes from `Pickers` in `regmanager.json`. Patterns are matched in order and the first match wins. `Printers` and `SerialPorts` are read from the PC. Any other list name refers to a fixed list under `Lists`:
 
 ```json
-"Pickers": { "*Printer": "Printers", "*Port": "SerialPorts" }
+"Pickers": {
+    "*PrinterType": "PrinterTypes",
+    "*Printer": "Printers",
+    "*Port": "SerialPorts"
+},
+"Lists": {
+    "PrinterTypes": [
+        "Generic",
+        { "Value": "Eltron", "Detail": "Eltron/Zebra label printer" }
+    ]
+}
 ```
+
+If a list is empty, the editor falls back to typing the value.
 
 ## Usage
 

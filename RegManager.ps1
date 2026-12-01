@@ -84,8 +84,11 @@ $config = [pscustomobject]@{
     Keys       = @()
     OutputFile = 'registry\snapshot.reg'
     DebounceMs = 1000
-    # Value-name pattern -> list to pick from in the Edit menu (first match wins).
-    Pickers    = [pscustomobject][ordered]@{ '*Printer' = 'Printers'; '*Port' = 'SerialPorts' }
+    # Value-name pattern -> list to pick from in the Edit menu (first match wins). A list is
+    # either built in (Printers, SerialPorts) or named under Lists.
+    Pickers    = [pscustomobject][ordered]@{ '*PrinterType' = 'PrinterTypes'; '*Printer' = 'Printers'; '*Port' = 'SerialPorts' }
+    # Fixed choices: each entry is a string, or { "Value": "...", "Detail": "..." }.
+    Lists      = [pscustomobject]@{ PrinterTypes = @() }
 }
 $configDir = $scriptDir
 if (Test-Path -LiteralPath $ConfigPath) {
@@ -586,14 +589,27 @@ $pickerSources = @{
     }
 }
 
+function Test-ConfigList([string]$Source) {
+    $null -ne $config.Lists -and $null -ne $config.Lists.PSObject.Properties[$Source]
+}
+
 function Get-PickerSource([string]$ValueName) {
     foreach ($p in $config.Pickers.PSObject.Properties) {
         if ($ValueName -notlike $p.Name) { continue }
-        if ($pickerSources.ContainsKey($p.Value)) { return $p.Value }
-        Write-Warning "Unknown picker '$($p.Value)' for '$($p.Name)' in the config. Known: $($pickerSources.Keys -join ', ')"
+        if ($pickerSources.ContainsKey($p.Value) -or (Test-ConfigList $p.Value)) { return $p.Value }
+        $known = @($pickerSources.Keys) + @(if ($config.Lists) { $config.Lists.PSObject.Properties.Name })
+        Write-Warning "Unknown picker '$($p.Value)' for '$($p.Name)' in the config. Known: $($known -join ', ')"
         return $null
     }
     $null
+}
+
+function Get-PickerItems([string]$Source) {
+    if ($pickerSources.ContainsKey($Source)) { return @(& $pickerSources[$Source]) }
+    @($config.Lists.$Source | Where-Object { $_ } | ForEach-Object {
+        if ($_ -is [string]) { [pscustomobject]@{ Value = $_; Detail = '' } }
+        else { [pscustomobject]@{ Value = [string]$_.Value; Detail = [string]$_.Detail } }
+    })
 }
 
 $valueTypes = 'String', 'DWord', 'ExpandString', 'MultiString', 'QWord', 'Binary'
@@ -614,7 +630,7 @@ function Edit-Value($Sections, [string]$KeyPath, [string]$ValueName, [string]$Va
     $source = Get-PickerSource $ValueName
 
     if ($source -and $ValueType -eq 'String') {
-        $items = @(& $pickerSources[$source])
+        $items = @(Get-PickerItems $source)
         if ($items.Count) {
             $width = ($items | ForEach-Object { $_.Value.Length } | Measure-Object -Maximum).Maximum
             Write-Host ''
@@ -631,7 +647,8 @@ function Edit-Value($Sections, [string]$KeyPath, [string]$ValueName, [string]$Va
             }
             return Set-RegValue $Sections $KeyPath $ValueName $ValueType @($answer)
         }
-        Write-Host "No $source found on this PC."
+        if (Test-ConfigList $source) { Write-Host "The $source list is empty; add entries under Lists in $ConfigPath." }
+        else { Write-Host "No $source found on this PC." }
     }
 
     $hint = switch ($ValueType) {
