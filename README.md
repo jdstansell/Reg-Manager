@@ -21,6 +21,28 @@ Edit `regmanager.json`:
 
 `Keys` accepts one or more keys (`HKLM`, `HKCU`, `HKCR`, `HKU`, `HKCC`, or the full hive names). All keys go into one file. A relative `OutputFile` is resolved from the folder that holds the config file.
 
+## Interactive editor
+
+Double-click `RegManager.cmd`, or run `.\RegManager.ps1` with no arguments. The `.cmd` launcher works even where PowerShell's execution policy blocks scripts.
+
+```
+[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Computer Systems, Inc\County Recorder System]
+    1  TwainSource            DWord        -1 (0xffffffff)
+    2  ReceiptPrinter         String       ""
+   ...
+  <number> edit   A add value   D <number> delete value   K change key   Q finish
+```
+
+- Pick a value by number. For printer values (`*Printer`), you get a list of the printers installed on this PC. For port values (`*Port`), you get the COM ports. Choose one by number, or type any other value.
+- Other values prompt for text or a number. Numbers accept decimal, `-1` or `0x` hex. Press Enter to keep the current value, or type `~` to clear it.
+- Each change is saved to the `.reg` file straight away. When you quit, it asks whether to Import into this PC's registry and whether to commit and push.
+
+Which values get a list comes from `Pickers` in `regmanager.json`. Patterns are matched in order and the first match wins:
+
+```json
+"Pickers": { "*Printer": "Printers", "*Port": "SerialPorts" }
+```
+
 ## Usage
 
 ```powershell

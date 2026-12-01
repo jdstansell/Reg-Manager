@@ -3,6 +3,8 @@
     Snapshot a registry area to a .reg file, edit the file, and apply it back to the registry.
 
 .DESCRIPTION
+    Edit        - (default) Interactive menu: browse values, pick installed printers / ports from
+                  a list, add or remove values, then optionally import and commit.
     Export      - Read the configured key(s) and write them to the .reg file (overwrites any edits).
     Watch       - Keep the .reg file in sync with live registry changes (Ctrl+C to stop).
                   Never overwrites edits that haven't been imported yet.
@@ -19,6 +21,8 @@
     Settings come from regmanager.json; -Key / -OutFile override it.
 
 .EXAMPLE
+    .\RegManager.ps1
+.EXAMPLE
     .\RegManager.ps1 Export
 .EXAMPLE
     .\RegManager.ps1 Set -Path Settings -Name Timeout -Value 30 -Type DWord
@@ -31,9 +35,9 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('Export', 'Watch', 'Status', 'Import', 'Show', 'Set', 'RemoveValue', 'RemoveKey')]
-    [string]$Action,
+    [Parameter(Position = 0)]
+    [ValidateSet('Edit', 'Export', 'Watch', 'Status', 'Import', 'Show', 'Set', 'RemoveValue', 'RemoveKey')]
+    [string]$Action = 'Edit',
 
     # Registry key(s) to manage, e.g. 'HKCU\Software\MyApp'.
     [string[]]$Key,
@@ -76,7 +80,13 @@ $ErrorActionPreference = 'Stop'
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigPath) { $ConfigPath = Join-Path $scriptDir 'regmanager.json' }
 
-$config = [pscustomobject]@{ Keys = @(); OutputFile = 'registry\snapshot.reg'; DebounceMs = 1000 }
+$config = [pscustomobject]@{
+    Keys       = @()
+    OutputFile = 'registry\snapshot.reg'
+    DebounceMs = 1000
+    # Value-name pattern -> list to pick from in the Edit menu (first match wins).
+    Pickers    = [pscustomobject][ordered]@{ '*Printer' = 'Printers'; '*Port' = 'SerialPorts' }
+}
 $configDir = $scriptDir
 if (Test-Path -LiteralPath $ConfigPath) {
     $loaded = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
@@ -422,10 +432,16 @@ function ConvertTo-Number([string[]]$Data, [int]$Bits) {
     $style = [Globalization.NumberStyles]::Integer
     if ($s -match '^0x([0-9a-f]+)$') { $s = $Matches[1]; $style = [Globalization.NumberStyles]::HexNumber }
     try {
-        if ($Bits -eq 32) { [uint32]::Parse($s, $style) } else { [uint64]::Parse($s, $style) }
+        # Negative numbers are stored as their two's complement (-1 -> 0xffffffff).
+        if ($s.StartsWith('-')) {
+            if ($Bits -eq 32) { [BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]::Parse($s)), 0) }
+            else { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]::Parse($s)), 0) }
+        }
+        elseif ($Bits -eq 32) { [uint32]::Parse($s, $style) }
+        else { [uint64]::Parse($s, $style) }
     }
     catch {
-        throw "'$($Data -join '')' is not a valid $Bits-bit number (use decimal or 0x hex)."
+        throw "'$($Data -join '')' is not a valid $Bits-bit number (use decimal, -1, or 0x hex)."
     }
 }
 
@@ -456,6 +472,287 @@ function Format-RegEntry([string]$ValueName, [string]$ValueType, [string[]]$Data
     }
 }
 
+# ---------------------------------------------------------------- edit operations
+
+function Get-ValueLabel([string]$ValueName) {
+    if ($ValueName -eq '') { '(Default)' } else { $ValueName }
+}
+
+# Each operation changes the parsed file and returns a one-line description of the change.
+function Set-RegValue($Sections, [string]$KeyPath, [string]$ValueName, [string]$ValueType, [string[]]$Data) {
+    $section = Get-ValueSection $Sections $KeyPath
+    $index = Find-Entry $section $ValueName
+    if (-not $ValueType) {
+        $existing = if ($index -ge 0) { Get-EntryType $section.Entries[$index].Text }
+        $ValueType = if ($existing) { $existing } else { 'String' }
+    }
+    if ($Data.Count -gt 1 -and $ValueType -notin 'MultiString', 'Binary') {
+        throw "Only MultiString and Binary values take several items (type is $ValueType)."
+    }
+
+    $entry = [pscustomobject]@{ Name = $ValueName; Text = (Format-RegEntry $ValueName $ValueType $Data) }
+    if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
+    "Set $KeyPath\$(Get-ValueLabel $ValueName) ($ValueType) = $($Data -join ', ')"
+}
+
+function Remove-RegValue($Sections, [string]$KeyPath, [string]$ValueName) {
+    $section = Get-ValueSection $Sections $KeyPath
+    $index = Find-Entry $section $ValueName
+    $entry = [pscustomobject]@{ Name = $ValueName; Text = (Format-RegName $ValueName) + '=-' }
+    if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
+    "Remove value $KeyPath\$(Get-ValueLabel $ValueName)"
+}
+
+function Remove-RegKey($Sections, [string]$KeyPath) {
+    if ($managedRoots -contains $KeyPath) {
+        throw "$KeyPath is a managed root key. Remove it from 'Keys' in the config instead."
+    }
+    foreach ($s in @($Sections | Where-Object { Test-UnderPath $_.Path $KeyPath })) { [void]$Sections.Remove($s) }
+    [void](Add-Section $Sections $KeyPath $true)
+    "Remove key $KeyPath"
+}
+
+function Invoke-Import {
+    if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
+
+    $backupDir = Join-Path (Split-Path -Parent $file) 'backups'
+    $backup = Join-Path $backupDir ('{0}.{1}.reg' -f [IO.Path]::GetFileNameWithoutExtension($file), (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    try {
+        Write-RegFile $backup (Get-RegSnapshot $keys)
+        Write-Host "Backed up current registry to $backup"
+    }
+    catch {
+        Write-Warning "Could not back up current state: $_"
+    }
+
+    $r = Invoke-Reg import $file
+    if ($r.ExitCode -ne 0) {
+        $hint = if ($managedRoots -match '^HKEY_LOCAL_MACHINE') { ' HKLM keys need PowerShell running as administrator.' } else { '' }
+        throw "reg import failed: $($r.Output)$hint"
+    }
+    Write-Host "Imported $file"
+
+    # The file now mirrors the registry again (deletion markers drop out).
+    Update-Snapshot
+}
+
+# ---------------------------------------------------------------- interactive editor
+
+# Decodes a .reg entry for display.
+function ConvertFrom-RegEntry([string]$Text) {
+    $data = $Text -replace '^(?:@|"(?:[^"\\]|\\.)*")=', ''
+    $type = Get-EntryType $Text
+    $display = switch ($type) {
+        'String' { '"' + ($data.Substring(1, $data.Length - 2) -replace '\\(.)', '$1') + '"' }
+        'DWord' {
+            $n = [Convert]::ToUInt32($data.Substring(6), 16)
+            $signed = [BitConverter]::ToInt32([BitConverter]::GetBytes($n), 0)
+            if ($signed -lt 0) { "$signed (0x$($n.ToString('x8')))" } else { "$n (0x$($n.ToString('x')))" }
+        }
+        default {
+            if (-not $type) { break }
+            $hex = ($data -replace '^hex(\([0-9a-f]+\))?:', '') -replace '\\\r?\n\s*', ''
+            $bytes = [byte[]]@($hex -split ',' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_, 16) })
+            switch ($type) {
+                'ExpandString' { '"' + [Text.Encoding]::Unicode.GetString($bytes).TrimEnd([char]0) + '"' }
+                'MultiString' {
+                    $items = @([Text.Encoding]::Unicode.GetString($bytes).Split([char]0) | Where-Object { $_ -ne '' })
+                    if ($items) { ($items | ForEach-Object { '"' + $_ + '"' }) -join ' | ' } else { '(empty)' }
+                }
+                'QWord' { if ($bytes.Count -eq 8) { [BitConverter]::ToUInt64($bytes, 0).ToString() } else { $hex } }
+                'Binary' {
+                    $shown = @($bytes | Select-Object -First 16 | ForEach-Object { $_.ToString('x2') }) -join ','
+                    if ($bytes.Count -gt 16) { "$shown,... ($($bytes.Count) bytes)" } elseif ($shown) { $shown } else { '(empty)' }
+                }
+            }
+        }
+    }
+    if ($data -eq '-') { $type = 'Delete'; $display = '(will be deleted on Import)' }
+    elseif (-not $type) { $type = '?'; $display = $data }
+    [pscustomobject]@{ Type = $type; Display = $display }
+}
+
+# Lists offered when editing a matching value (see Pickers in the config).
+$pickerSources = @{
+    Printers    = {
+        Get-CimInstance Win32_Printer | Sort-Object Name | ForEach-Object {
+            [pscustomobject]@{ Value = $_.Name; Detail = $_.DriverName + $(if ($_.Default) { '  (default)' } else { '' }) }
+        }
+    }
+    SerialPorts = {
+        [IO.Ports.SerialPort]::GetPortNames() | Sort-Object -Unique | ForEach-Object {
+            [pscustomobject]@{ Value = $_; Detail = '' }
+        }
+    }
+}
+
+function Get-PickerSource([string]$ValueName) {
+    foreach ($p in $config.Pickers.PSObject.Properties) {
+        if ($ValueName -notlike $p.Name) { continue }
+        if ($pickerSources.ContainsKey($p.Value)) { return $p.Value }
+        Write-Warning "Unknown picker '$($p.Value)' for '$($p.Name)' in the config. Known: $($pickerSources.Keys -join ', ')"
+        return $null
+    }
+    $null
+}
+
+$valueTypes = 'String', 'DWord', 'ExpandString', 'MultiString', 'QWord', 'Binary'
+
+function Read-ValueType {
+    for ($i = 0; $i -lt $valueTypes.Count; $i++) { Write-Host ('  {0}  {1}' -f ($i + 1), $valueTypes[$i]) }
+    $answer = (Read-Host 'Type (Enter for String)').Trim()
+    if ($answer -eq '') { return 'String' }
+    if ($answer -match '^\d$' -and [int]$answer -ge 1 -and [int]$answer -le $valueTypes.Count) { return $valueTypes[[int]$answer - 1] }
+    $match = $valueTypes | Where-Object { $_ -ieq $answer }
+    if ($match) { return $match }
+    throw "Unknown type '$answer'."
+}
+
+# Prompts for a value's new data. Returns the change description, or $null if nothing changed.
+function Edit-Value($Sections, [string]$KeyPath, [string]$ValueName, [string]$ValueType) {
+    $label = Get-ValueLabel $ValueName
+    $source = Get-PickerSource $ValueName
+
+    if ($source -and $ValueType -eq 'String') {
+        $items = @(& $pickerSources[$source])
+        if ($items.Count) {
+            $width = ($items | ForEach-Object { $_.Value.Length } | Measure-Object -Maximum).Maximum
+            Write-Host ''
+            Write-Host "$source for ${label}:"
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                Write-Host ('  {0,3}  {1}  {2}' -f ($i + 1), $items[$i].Value.PadRight($width), $items[$i].Detail)
+            }
+            Write-Host '    0  (clear)'
+            $answer = Read-Host 'Pick a number or type a value (Enter keeps the current value)'
+            if ($answer -eq '') { return $null }
+            if ($answer -match '^\d+$' -and [long]$answer -le $items.Count) {
+                $picked = if ([long]$answer -eq 0) { '' } else { $items[[int]$answer - 1].Value }
+                return Set-RegValue $Sections $KeyPath $ValueName $ValueType @($picked)
+            }
+            return Set-RegValue $Sections $KeyPath $ValueName $ValueType @($answer)
+        }
+        Write-Host "No $source found on this PC."
+    }
+
+    $hint = switch ($ValueType) {
+        { $_ -in 'DWord', 'QWord' } { 'a number: decimal, -1, or 0x hex' }
+        'MultiString' { 'items separated by |, ~ to clear' }
+        'Binary' { 'hex bytes like 01,ff,a0, ~ to clear' }
+        default { 'text, ~ to clear' }
+    }
+    $answer = Read-Host "New value for $label ($hint; Enter keeps the current value)"
+    if ($answer -eq '') { return $null }
+
+    $data = if ($answer -eq '~') { if ($ValueType -eq 'MultiString') { @() } else { @('') } }
+            elseif ($ValueType -eq 'MultiString') { @($answer -split '\|' | ForEach-Object { $_.Trim() }) }
+            else { @($answer) }
+    Set-RegValue $Sections $KeyPath $ValueName $ValueType $data
+}
+
+function Select-Key($Sections, [string]$Current) {
+    $paths = @($Sections | Where-Object { -not $_.Delete } | ForEach-Object { $_.Path })
+    Write-Host ''
+    for ($i = 0; $i -lt $paths.Count; $i++) {
+        $mark = if ($paths[$i] -ieq $Current) { '*' } else { ' ' }
+        Write-Host ('  {0,3} {1} {2}' -f ($i + 1), $mark, $paths[$i])
+    }
+    $answer = (Read-Host 'Key number, or a new subkey path under the managed key (Enter keeps the current key)').Trim()
+    if ($answer -eq '') { return $Current }
+    if ($answer -match '^\d+$' -and [long]$answer -ge 1 -and [long]$answer -le $paths.Count) { return $paths[[int]$answer - 1] }
+    Resolve-EditPath $answer
+}
+
+function Invoke-InteractiveEdit {
+    $sections = Read-RegDocument
+    $keyPath = Resolve-EditPath $Path
+    $changes = New-Object System.Collections.Generic.List[string]
+
+    while ($true) {
+        $section = Find-ValueSection $sections $keyPath
+        $entries = @(if ($section) { $section.Entries | Where-Object { $null -ne $_.Name } })
+
+        Write-Host ''
+        Write-Host "[$keyPath]" -ForegroundColor Cyan
+        if (-not $entries) { Write-Host '  (no values)' }
+        $width = ($entries | ForEach-Object { (Get-ValueLabel $_.Name).Length } | Measure-Object -Maximum).Maximum
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $info = ConvertFrom-RegEntry $entries[$i].Text
+            $line = '  {0,3}  {1}  {2,-12} {3}' -f ($i + 1), (Get-ValueLabel $entries[$i].Name).PadRight($width), $info.Type, $info.Display
+            if ($info.Type -eq 'Delete') { Write-Host $line -ForegroundColor DarkYellow } else { Write-Host $line }
+        }
+        Write-Host ''
+        Write-Host '  <number> edit   A add value   D <number> delete value   K change key   Q finish' -ForegroundColor DarkGray
+        $choice = (Read-Host 'Choose').Trim()
+
+        $change = $null
+        try {
+            if ($choice -match '^\d+$') {
+                $n = [long]$choice
+                if ($n -lt 1 -or $n -gt $entries.Count) { Write-Warning "There is no value $choice."; continue }
+                $entry = $entries[$n - 1]
+                $type = Get-EntryType $entry.Text
+                if (-not $type) { Write-Host "$(Get-ValueLabel $entry.Name) has no type yet; pick one:"; $type = Read-ValueType }
+                $change = Edit-Value $sections $keyPath $entry.Name $type
+            }
+            elseif ($choice -match '^a$') {
+                $newName = Read-Host 'New value name (@ for the (Default) value)'
+                if ($newName -eq '') { continue }
+                if ($newName -eq '@') { $newName = '' }
+                $change = Edit-Value $sections $keyPath $newName (Read-ValueType)
+            }
+            elseif ($choice -match '^d\s*(\d+)$') {
+                $n = [long]$Matches[1]
+                if ($n -lt 1 -or $n -gt $entries.Count) { Write-Warning "There is no value $n."; continue }
+                $valueName = $entries[$n - 1].Name
+                if ((Read-Host "Delete $(Get-ValueLabel $valueName)? [y/N]") -match '^y') {
+                    $change = Remove-RegValue $sections $keyPath $valueName
+                }
+            }
+            elseif ($choice -match '^k$') {
+                $keyPath = Select-Key $sections $keyPath
+                continue
+            }
+            elseif ($choice -match '^q$') {
+                break
+            }
+            elseif ($choice -ne '') {
+                Write-Warning "Unknown choice '$choice'."
+            }
+        }
+        catch {
+            Write-Warning $_.Exception.Message
+            continue
+        }
+
+        if ($change) {
+            Write-RegDocument $sections
+            $changes.Add($change)
+            Write-Host "Saved to file: $change" -ForegroundColor Green
+        }
+        elseif ($choice -match '^\d+$|^a$') {
+            Write-Host 'Nothing changed.'
+        }
+    }
+
+    if (-not $changes.Count) { Write-Host 'No changes made.'; return }
+    Write-Host ''
+    Write-Host "$($changes.Count) change(s) saved to $file"
+
+    if ((Read-Host "Apply them to this PC's registry now (Import)? [y/N]") -match '^y') {
+        try { Invoke-Import } catch { Write-Warning $_.Exception.Message }
+    }
+
+    $doCommit = $Commit -or ((Read-Host 'Commit the file to git? [y/N]') -match '^y')
+    if ($doCommit) {
+        if (-not $Push) { $script:Push = (Read-Host 'Push to GitHub as well? [y/N]') -match '^y' }
+        $subject = if ($changes.Count -eq 1) { $changes[0] } else { "Edit $($changes.Count) registry values" }
+        $body = if ($changes.Count -gt 1) { "`n`n" + (($changes | ForEach-Object { "- $_" }) -join "`n") } else { '' }
+        Invoke-GitSync ($subject + $body)
+    }
+}
+
+# ---------------------------------------------------------------- actions
+
 $nameGiven = $PSBoundParameters.ContainsKey('Name')
 
 function Get-ValueNameParam {
@@ -469,9 +766,11 @@ function Save-Edit($Sections, [string]$Description) {
     if ($Commit) { Invoke-GitSync $Description }
 }
 
-# ---------------------------------------------------------------- actions
-
 switch ($Action) {
+    'Edit' {
+        Invoke-InteractiveEdit
+    }
+
     'Export' {
         Update-Snapshot
     }
@@ -500,24 +799,7 @@ switch ($Action) {
     }
 
     'Import' {
-        if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
-
-        $backupDir = Join-Path (Split-Path -Parent $file) 'backups'
-        $backup = Join-Path $backupDir ('{0}.{1}.reg' -f [IO.Path]::GetFileNameWithoutExtension($file), (Get-Date -Format 'yyyyMMdd-HHmmss'))
-        try {
-            Write-RegFile $backup (Get-RegSnapshot $keys)
-            Write-Host "Backed up current registry to $backup"
-        }
-        catch {
-            Write-Warning "Could not back up current state: $_"
-        }
-
-        $r = Invoke-Reg import $file
-        if ($r.ExitCode -ne 0) { throw "reg import failed: $($r.Output)" }
-        Write-Host "Imported $file"
-
-        # The file now mirrors the registry again (deletion markers drop out).
-        Update-Snapshot
+        Invoke-Import
     }
 
     'Show' {
@@ -537,49 +819,20 @@ switch ($Action) {
         $target = Resolve-EditPath $Path
         $valueName = Get-ValueNameParam
         if (-not $PSBoundParameters.ContainsKey('Value')) { throw '-Value is required for Set.' }
-
         $sections = Read-RegDocument
-        $section = Get-ValueSection $sections $target
-        $index = Find-Entry $section $valueName
-
-        $valueType = if ($Type) { $Type }
-                     elseif ($index -ge 0 -and (Get-EntryType $section.Entries[$index].Text)) { Get-EntryType $section.Entries[$index].Text }
-                     else { 'String' }
-        if ($Value.Count -gt 1 -and $valueType -notin 'MultiString', 'Binary') {
-            throw "Only MultiString and Binary values take several -Value items (type is $valueType)."
-        }
-
-        $entry = [pscustomobject]@{ Name = $valueName; Text = (Format-RegEntry $valueName $valueType $Value) }
-        if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
-
-        $label = if ($valueName -eq '') { '(Default)' } else { $valueName }
-        Save-Edit $sections "Set $target\$label ($valueType) = $($Value -join ', ')"
+        Save-Edit $sections (Set-RegValue $sections $target $valueName $Type $Value)
     }
 
     'RemoveValue' {
         $target = Resolve-EditPath $Path
         $valueName = Get-ValueNameParam
-
         $sections = Read-RegDocument
-        $section = Get-ValueSection $sections $target
-        $index = Find-Entry $section $valueName
-        $entry = [pscustomobject]@{ Name = $valueName; Text = (Format-RegName $valueName) + '=-' }
-        if ($index -ge 0) { $section.Entries[$index] = $entry } else { $section.Entries.Add($entry) }
-
-        $label = if ($valueName -eq '') { '(Default)' } else { $valueName }
-        Save-Edit $sections "Remove value $target\$label"
+        Save-Edit $sections (Remove-RegValue $sections $target $valueName)
     }
 
     'RemoveKey' {
         $target = Resolve-EditPath $Path
-        if ($managedRoots -contains $target) {
-            throw "$target is a managed root key. Remove it from 'Keys' in the config instead."
-        }
-
         $sections = Read-RegDocument
-        foreach ($s in @($sections | Where-Object { Test-UnderPath $_.Path $target })) { [void]$sections.Remove($s) }
-        [void](Add-Section $sections $target $true)
-
-        Save-Edit $sections "Remove key $target"
+        Save-Edit $sections (Remove-RegKey $sections $target)
     }
 }
