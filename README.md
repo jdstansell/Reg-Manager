@@ -36,6 +36,8 @@ Reg-Manager
   4  Edit the working .reg file
   5  Compare the working file with the registry
   6  Apply the working file to the registry (Import)
+  7  Open a .reg file from another folder
+  8  Save the working file to the registry folder
   Q  Quit
 ```
 
@@ -46,6 +48,9 @@ Reg-Manager
   2. CSV in `reports`, one row per value (Computer, Key, Name, Type, Value). Opens in Excel.
   3. Text in `reports`, a readable table grouped by key.
 - **4** opens the editor below.
+- **7** opens a `.reg` file from anywhere, for example one exported with regedit or copied from another PC. Type its path, or drag the file into the window. You can also give a folder and pick a file from it. It becomes the working file, so you can edit it (4), compare it (5) and import it (6). You work on a copy, and the original file is never changed. The file must be a regedit "Windows Registry Editor Version 5.00" file.
+- **8** saves the working file, including your edits, into the `registry` folder. It suggests the original file name, and you can type another. The saved file becomes the working file, and you're offered a git commit and push. If you quit with an opened file that hasn't been saved, it asks whether to save it first. For a file that's already in the `registry` folder, 8 saves a copy under a new name.
+- Import backups always go to `registry\backups`, including for files opened with 7.
 
 ## Interactive editor
 

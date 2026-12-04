@@ -523,7 +523,8 @@ function Remove-RegKey($Sections, [string]$KeyPath) {
 function Invoke-Import {
     if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
 
-    $backupDir = Join-Path (Split-Path -Parent $file) 'backups'
+    # Always under the registry folder, even for a working file opened from elsewhere.
+    $backupDir = Join-Path $regDir 'backups'
     $backup = Join-Path $backupDir ('{0}.{1}.reg' -f [IO.Path]::GetFileNameWithoutExtension($file), (Get-Date -Format 'yyyyMMdd-HHmmss'))
     try {
         Write-RegFile $backup (Get-RegSnapshot $keys)
@@ -764,6 +765,11 @@ function Invoke-InteractiveEdit {
         try { Invoke-Import } catch { Write-Warning $_.Exception.Message }
     }
 
+    if ($script:openedFrom) {
+        Write-Host "This is a copy of $script:openedFrom. Use 8 on the main menu to save it to $regDir."
+        return
+    }
+
     $doCommit = $Commit -or ((Read-Host 'Commit the file to git? [y/N]') -match '^y')
     if ($doCommit) {
         if (-not $Push) { $script:Push = (Read-Host 'Push to GitHub as well? [y/N]') -match '^y' }
@@ -777,6 +783,9 @@ function Invoke-InteractiveEdit {
 
 # Folder the menu lists .reg files from and saves new ones to.
 $regDir = Split-Path -Parent $file
+
+# Set while the working file is a temporary copy of a .reg file opened from another folder.
+$script:openedFrom = $null
 
 # Compares the working file with the live registry. Returns $true when they match.
 function Show-Status {
@@ -814,7 +823,76 @@ function Set-WorkingFile([string]$NewFile) {
     $script:file = $NewFile
     $script:keys = $roots
     $script:managedRoots = $roots
+    $script:openedFrom = $null
     Write-Host "Working file is now $NewFile" -ForegroundColor Green
+}
+
+# Opens a .reg file from anywhere (or picks one from a folder) as the working file. Edits go to a
+# temporary copy, so the original is never changed; Save-WorkingFileToRegDir keeps the result.
+function Open-ExternalRegFile {
+    $answer = (Read-Host 'Path of a .reg file, or a folder to list (you can drag it into this window)').Trim().Trim('"').Trim("'")
+    if (-not $answer) { return }
+    if (-not (Test-Path -LiteralPath $answer)) { throw "Not found: $answer" }
+
+    $item = Get-Item -LiteralPath $answer
+    if ($item.PSIsContainer) {
+        $files = @(Get-ChildItem -LiteralPath $item.FullName -Filter *.reg -File | Sort-Object Name)
+        if (-not $files) { Write-Host "No .reg files in $($item.FullName)"; return }
+        Write-Host ''
+        Write-Host ".reg files in $($item.FullName):" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            Write-Host ('  {0,3}  {1}  {2:yyyy-MM-dd HH:mm}' -f ($i + 1), $files[$i].Name, $files[$i].LastWriteTime)
+        }
+        $pick = (Read-Host 'Number to open (Enter to go back)').Trim()
+        if (-not $pick) { return }
+        if ($pick -notmatch '^\d+$' -or [long]$pick -lt 1 -or [long]$pick -gt $files.Count) { throw "There is no file $pick." }
+        $item = $files[[int]$pick - 1]
+    }
+    $source = $item.FullName
+
+    # Files already in the registry folder are edited in place, as with option 1.
+    if (Test-UnderPath $source $regDir) { Set-WorkingFile $source; return }
+
+    $text = Read-RegFile $source
+    if ($text -notmatch '^Windows Registry Editor Version 5\.00') {
+        throw "$source isn't a Windows Registry Editor 5.00 file. Export it again from regedit as a 'Registration Files (*.reg)' file."
+    }
+    $copy = Join-Path ([IO.Path]::GetTempPath()) "RegManager\$($item.Name)"
+    Write-RegFile $copy $text
+    Set-WorkingFile $copy
+    $script:openedFrom = $source
+    Write-Host "Opened a copy of $source; the original won't be changed."
+    Write-Host 'Edit it with 4, apply it with 6, then save it to the registry folder with 8.'
+}
+
+# Asks for a file name in the registry folder. Returns the full path, or $null if the person
+# declined to overwrite an existing file.
+function Read-RegDirTarget([string]$Suggested) {
+    $name = (Read-Host "File name in $regDir (Enter for $Suggested)").Trim().Trim('"')
+    if (-not $name) { $name = $Suggested }
+    if (-not $name.EndsWith('.reg', [StringComparison]::OrdinalIgnoreCase)) { $name += '.reg' }
+    $target = Join-Path $regDir $name
+    if ((Test-Path -LiteralPath $target) -and (Read-Host "$name already exists. Overwrite? [y/N]") -notmatch '^y') { return $null }
+    $target
+}
+
+# Saves the working file (with any edits) to the registry folder and makes the saved file the
+# working file. Also works as "save as" for a file that is already there.
+function Save-WorkingFileToRegDir {
+    $from = $script:openedFrom
+    $target = Read-RegDirTarget (Split-Path -Leaf $(if ($from) { $from } else { $file }))
+    if (-not $target) { return }
+    if ($target -ieq $file) { Write-Host "That is the working file; it's already saved."; return }
+
+    Write-RegFile $target (Read-RegFile $file)
+    Write-Host "Saved to $target" -ForegroundColor Green
+    Set-WorkingFile $target
+
+    if ((Read-Host 'Commit it to git? [y/N]') -match '^y') {
+        if (-not $Push) { $script:Push = (Read-Host 'Push to GitHub as well? [y/N]') -match '^y' }
+        $leaf = Split-Path -Leaf $target
+        Invoke-GitSync $(if ($from) { "Save $leaf (from $(Split-Path -Leaf $from))" } else { "Save $leaf" })
+    }
 }
 
 function Show-RegFiles {
@@ -988,12 +1066,8 @@ function Save-LiveKey([string]$KeyPath) {
 
 # Saves a live key (with its subkeys) to a new .reg file in the registry folder.
 function Save-KeyToFile([string]$KeyPath) {
-    $suggested = (($KeyPath -split '\\')[-1] -replace '[\\/:*?"<>|]', '_') + '.reg'
-    $name = (Read-Host "File name in $regDir (Enter for $suggested)").Trim()
-    if (-not $name) { $name = $suggested }
-    if (-not $name.EndsWith('.reg', [StringComparison]::OrdinalIgnoreCase)) { $name += '.reg' }
-    $target = Join-Path $regDir $name
-    if ((Test-Path -LiteralPath $target) -and (Read-Host "$name already exists. Overwrite? [y/N]") -notmatch '^y') { return }
+    $target = Read-RegDirTarget ((($KeyPath -split '\\')[-1] -replace '[\\/:*?"<>|]', '_') + '.reg')
+    if (-not $target) { return }
 
     Write-RegFile $target (Get-RegSnapshot @($KeyPath))
     Write-Host "Saved $KeyPath to $target" -ForegroundColor Green
@@ -1051,6 +1125,9 @@ function Show-MainMenu {
         Write-Host 'Reg-Manager' -ForegroundColor Cyan
         Write-Host "  Working file: $file" -ForegroundColor DarkGray
         Write-Host "  Key:          $($keys -join ', ')" -ForegroundColor DarkGray
+        if ($script:openedFrom) {
+            Write-Host "  Opened from:  $script:openedFrom (not saved to the registry folder yet)" -ForegroundColor DarkYellow
+        }
         Write-Host ''
         Write-Host '  1  Show available .reg files'
         Write-Host '  2  Show installed printers'
@@ -1058,6 +1135,8 @@ function Show-MainMenu {
         Write-Host '  4  Edit the working .reg file'
         Write-Host '  5  Compare the working file with the registry'
         Write-Host '  6  Apply the working file to the registry (Import)'
+        Write-Host '  7  Open a .reg file from another folder'
+        Write-Host '  8  Save the working file to the registry folder'
         Write-Host '  Q  Quit'
         $choice = (Read-Host 'Choose').Trim()
         try {
@@ -1070,7 +1149,15 @@ function Show-MainMenu {
                 '^6$' {
                     if ((Read-Host "Write $(Split-Path -Leaf $file) into this PC's registry? [y/N]") -match '^y') { Invoke-Import }
                 }
-                '^q$' { return }
+                '^7$' { Open-ExternalRegFile }
+                '^8$' { Save-WorkingFileToRegDir }
+                '^q$' {
+                    if ($script:openedFrom -and
+                        (Read-Host "$(Split-Path -Leaf $script:openedFrom) hasn't been saved to the registry folder. Save it now? [Y/n]") -notmatch '^n') {
+                        Save-WorkingFileToRegDir
+                    }
+                    return
+                }
                 '^$' { }
                 default { Write-Warning "Unknown choice '$choice'." }
             }
