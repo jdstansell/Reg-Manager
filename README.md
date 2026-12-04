@@ -32,7 +32,7 @@ Reg-Manager
 
   1  Show available .reg files
   2  Show installed printers
-  3  Show current registry key
+  3  Show current PC registry key
   4  Edit the working .reg file
   5  Compare the working file with the registry
   6  Apply the working file to the registry (Import)
@@ -41,16 +41,17 @@ Reg-Manager
   Q  Quit
 ```
 
-- **1** lists the `.reg` files in the `registry` folder, including backups, with the keys each one contains. Pick one by number to make it the working file for this session.
+- **1** lists the `.reg` files in the `registry` folder, including any in subfolders, with the keys each one contains. Pick one by number to make it the working file for this session.
 - **2** lists the printers installed on this PC, with driver, port, default and share name. Press `S` to save the list. By default it saves a `.csv` (opens in Excel) to `reports\printers-<PC>-<date>.csv`. Type a name ending in `.txt` to save a plain table instead, or type a full path to save anywhere. The `reports` folder isn't tracked by git.
-- **3** asks for a key and shows its live values and subkeys. You can type the key as `HKLM\...`, `HKEY_LOCAL_MACHINE\...` or `HKLM:\...`; press Enter to use the managed key. From there, open a subkey by number or go up with `..`. Press `S` to save the key and its subkeys in one of three formats:
+- **3** lists the keys in `ViewKeys` in `regmanager.json`, plus the working file's key, and marks any that aren't on this PC. Pick one by number to see its live values and subkeys, or type any other key as `HKLM\...`, `HKEY_LOCAL_MACHINE\...` or `HKLM:\...`. Press Enter to go back. From there, open a subkey by number or go up with `..`. Press `S` to save the key and its subkeys in one of three formats:
   1. `.reg` file in the `registry` folder. It can be edited and imported, and you can make it the working file.
   2. CSV in `reports`, one row per value (Computer, Key, Name, Type, Value). Opens in Excel.
   3. Text in `reports`, a readable table grouped by key.
+
+  If the key isn't on this PC, for example where the County Recorder software isn't installed, it says so and offers to show the key's values as saved in the working file.
 - **4** opens the editor below.
 - **7** opens a `.reg` file from anywhere, for example one exported with regedit or copied from another PC. Type its path, or drag the file into the window. You can also give a folder and pick a file from it. It becomes the working file, so you can edit it (4), compare it (5) and import it (6). You work on a copy, and the original file is never changed. The file must be a regedit "Windows Registry Editor Version 5.00" file.
 - **8** saves the working file, including your edits, into the `registry` folder. It suggests the original file name, and you can type another. The saved file becomes the working file, and you're offered a git commit and push. If you quit with an opened file that hasn't been saved, it asks whether to save it first. For a file that's already in the `registry` folder, 8 saves a copy under a new name.
-- Import backups always go to `registry\backups`, including for files opened with 7.
 
 ## Interactive editor
 
@@ -132,5 +133,6 @@ Types: `String`, `ExpandString`, `MultiString`, `DWord`, `QWord`, `Binary`. Add 
 ## Notes
 
 - `HKLM` keys need an elevated PowerShell to import (and sometimes to export).
-- `Import` merges: it adds and updates keys and values but **does not delete** anything that is missing from the file. Before importing, the current state is saved to `backups\` next to the `.reg` file. That folder is ignored by git.
+- `Import` merges: it adds and updates keys and values but **does not delete** anything that is missing from the file. No backup is made, so export the key first (option 3, then S) if you want one.
+- Import into `HKLM` needs administrator rights. If RegManager isn't running as administrator, Windows asks for permission (UAC) just for the import.
 - `.reg` files are stored on disk as UTF-16LE, which is what `reg.exe` and regedit expect. `.gitattributes` makes git store them as UTF-8, so diffs are readable.

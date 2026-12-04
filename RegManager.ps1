@@ -11,7 +11,7 @@
     Watch       - Keep the .reg file in sync with live registry changes (Ctrl+C to stop).
                   Never overwrites edits that haven't been imported yet.
     Status      - Compare the live registry with the saved .reg file and show the differences.
-    Import      - Apply the saved .reg file to the registry (the current state is backed up first),
+    Import      - Apply the saved .reg file to the registry (asking for administrator rights if needed),
                   then refresh the file from the registry.
 
     Edits to the .reg file only (nothing touches the registry until Import):
@@ -91,6 +91,8 @@ $config = [pscustomobject]@{
     Pickers    = [pscustomobject][ordered]@{ '*PrinterType' = 'PrinterTypes'; '*Printer' = 'Printers'; '*Port' = 'SerialPorts' }
     # Fixed choices: each entry is a string, or { "Value": "...", "Detail": "..." }.
     Lists      = [pscustomobject]@{ PrinterTypes = @() }
+    # Keys offered by "Show current PC registry key" (the working file's keys are added too).
+    ViewKeys   = @()
 }
 $configDir = $scriptDir
 if (Test-Path -LiteralPath $ConfigPath) {
@@ -99,7 +101,8 @@ if (Test-Path -LiteralPath $ConfigPath) {
     $configDir = Split-Path -Parent (Resolve-Path -LiteralPath $ConfigPath)
 }
 
-$keys = @(if ($Key) { $Key } else { $config.Keys }) | Where-Object { $_ }
+# @() keeps a single key as an array, so $keys[0] is the key rather than its first letter.
+$keys = @(@(if ($Key) { $Key } else { $config.Keys }) | Where-Object { $_ })
 if (-not $keys) { throw "No registry keys specified. Set 'Keys' in $ConfigPath or pass -Key." }
 
 $file = if ($OutFile) { $OutFile } else { $config.OutputFile }
@@ -523,21 +526,20 @@ function Remove-RegKey($Sections, [string]$KeyPath) {
 function Invoke-Import {
     if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
 
-    # Always under the registry folder, even for a working file opened from elsewhere.
-    $backupDir = Join-Path $regDir 'backups'
-    $backup = Join-Path $backupDir ('{0}.{1}.reg' -f [IO.Path]::GetFileNameWithoutExtension($file), (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    try {
-        Write-RegFile $backup (Get-RegSnapshot $keys)
-        Write-Host "Backed up current registry to $backup"
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($managedRoots -match '^HKEY_LOCAL_MACHINE' -and -not $isAdmin) {
+        # HKLM needs administrator rights: run just the import elevated (Windows asks first).
+        Write-Host 'Writing to HKLM needs administrator rights. Approve the Windows prompt to continue.'
+        try {
+            $proc = Start-Process reg.exe -ArgumentList 'import', "`"$file`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+        }
+        catch { throw "Not imported: administrator rights weren't granted." }
+        if ($proc.ExitCode -ne 0) { throw "reg import failed (exit code $($proc.ExitCode))." }
     }
-    catch {
-        Write-Warning "Could not back up current state: $_"
-    }
-
-    $r = Invoke-Reg import $file
-    if ($r.ExitCode -ne 0) {
-        $hint = if ($managedRoots -match '^HKEY_LOCAL_MACHINE') { ' HKLM keys need PowerShell running as administrator.' } else { '' }
-        throw "reg import failed: $($r.Output)$hint"
+    else {
+        $r = Invoke-Reg import $file
+        if ($r.ExitCode -ne 0) { throw "reg import failed: $($r.Output)" }
     }
     Write-Host "Imported $file"
 
@@ -1074,14 +1076,60 @@ function Save-KeyToFile([string]$KeyPath) {
     if ((Read-Host 'Make it the working file? [Y/n]') -notmatch '^n') { Set-WorkingFile $target }
 }
 
+# For a key missing from this PC: offers to show it (and its subkeys) as saved in the working file.
+function Show-SavedKey([string]$KeyPath) {
+    $sections = @(try { ConvertFrom-RegText (Read-RegFile $file) $file } catch { })
+    $matching = @($sections | Where-Object { -not $_.Delete -and (Test-UnderPath $_.Path $KeyPath) })
+    if (-not $matching) { return }
+    if ((Read-Host "Show the copy saved in $(Split-Path -Leaf $file)? [Y/n]") -match '^n') { return }
+
+    foreach ($s in $matching) {
+        $entries = @($s.Entries | Where-Object { $null -ne $_.Name })
+        Write-Host ''
+        Write-Host "[$($s.Path)]  (from $(Split-Path -Leaf $file))" -ForegroundColor Cyan
+        if (-not $entries) { Write-Host '  (no values)' }
+        $width = ($entries | ForEach-Object { (Get-ValueLabel $_.Name).Length } | Measure-Object -Maximum).Maximum
+        foreach ($e in $entries) {
+            $info = ConvertFrom-RegEntry $e.Text
+            Write-Host ('  {0}  {1,-12} {2}' -f (Get-ValueLabel $e.Name).PadRight($width), $info.Type, $info.Display)
+        }
+    }
+    Write-Host ''
+    Read-Host 'Enter to go back' | Out-Null
+}
+
 # Reads a key from this PC's registry; lets you open subkeys and save the key to a .reg file.
 function Show-LiveKey {
-    $default = ConvertTo-FullRegPath $keys[0]
-    $answer = (Read-Host "Registry key to read (Enter for $default)").Trim()
-    $keyPath = if ($answer) { ConvertTo-RegKeyPath $answer } else { $default }
-    if (-not $keyPath) { throw "'$answer' doesn't start with a hive such as HKLM, HKCU or HKEY_LOCAL_MACHINE." }
+    # ViewKeys from the config, then the working file's keys, without duplicates.
+    $choices = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @(@($config.ViewKeys) + @($keys) | Where-Object { $_ })) {
+        $full = ConvertTo-RegKeyPath $k
+        if ($full -and -not ($choices | Where-Object { $_ -ieq $full })) { $choices.Add($full) }
+    }
+
+    Write-Host ''
+    Write-Host 'Registry keys:' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $choices.Count; $i++) {
+        $note = if (Test-Path -LiteralPath "Registry::$($choices[$i])") { '' } else { '  (not on this PC)' }
+        Write-Host ('  {0,3}  {1}' -f ($i + 1), $choices[$i]) -NoNewline
+        Write-Host $note -ForegroundColor DarkYellow
+    }
+    $answer = (Read-Host 'Number, or type another key (Enter to go back)').Trim()
+    if (-not $answer) { return }
+    $keyPath = if ($answer -match '^\d+$' -and [long]$answer -ge 1 -and [long]$answer -le $choices.Count) {
+        $choices[[int]$answer - 1]
+    }
+    else { ConvertTo-RegKeyPath $answer }
+    if (-not $keyPath) { throw "'$answer' isn't a number in the list or a key starting with a hive such as HKLM, HKCU or HKEY_LOCAL_MACHINE." }
 
     while ($true) {
+        if (-not (Test-Path -LiteralPath "Registry::$keyPath")) {
+            Write-Host ''
+            Write-Host "[$keyPath]" -ForegroundColor Cyan
+            Write-Host "  This key isn't in this PC's registry ($env:COMPUTERNAME)." -ForegroundColor DarkYellow
+            Show-SavedKey $keyPath
+            return
+        }
         try { $key = Open-RegKey $keyPath }
         catch { Write-Warning $_.Exception.Message; return }
         try {
@@ -1131,7 +1179,7 @@ function Show-MainMenu {
         Write-Host ''
         Write-Host '  1  Show available .reg files'
         Write-Host '  2  Show installed printers'
-        Write-Host '  3  Show current registry key'
+        Write-Host '  3  Show current PC registry key'
         Write-Host '  4  Edit the working .reg file'
         Write-Host '  5  Compare the working file with the registry'
         Write-Host '  6  Apply the working file to the registry (Import)'

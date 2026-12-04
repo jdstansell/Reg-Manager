@@ -2,6 +2,10 @@
     "Keys": [
         "HKLM\\SOFTWARE\\WOW6432Node\\Computer Systems, Inc\\County Recorder System"
     ],
+    "ViewKeys": [
+        "HKEY_CURRENT_USER\\Software\\Computer Systems, Inc\\County Recorder System",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Computer Systems, Inc\\County Recorder System"
+    ],
     "OutputFile": "registry\\csi.reg",
     "DebounceMs": 1000,
     "Pickers": {
