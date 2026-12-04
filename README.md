@@ -41,7 +41,10 @@ Reg-Manager
 
 - **1** lists the `.reg` files in the `registry` folder, including backups, with the keys each one contains. Pick one by number to make it the working file for this session.
 - **2** lists the printers installed on this PC, with driver, port, default and share name. Press `S` to save the list. By default it saves a `.csv` (opens in Excel) to `reports\printers-<PC>-<date>.csv`. Type a name ending in `.txt` to save a plain table instead, or type a full path to save anywhere. The `reports` folder isn't tracked by git.
-- **3** asks for a key and shows its live values and subkeys. You can type the key as `HKLM\...`, `HKEY_LOCAL_MACHINE\...` or `HKLM:\...`; press Enter to use the managed key. From there, open a subkey by number, go up with `..`, or press `S` to save the key to a new `.reg` file and optionally make it the working file.
+- **3** asks for a key and shows its live values and subkeys. You can type the key as `HKLM\...`, `HKEY_LOCAL_MACHINE\...` or `HKLM:\...`; press Enter to use the managed key. From there, open a subkey by number or go up with `..`. Press `S` to save the key and its subkeys in one of three formats:
+  1. `.reg` file in the `registry` folder. It can be edited and imported, and you can make it the working file.
+  2. CSV in `reports`, one row per value (Computer, Key, Name, Type, Value). Opens in Excel.
+  3. Text in `reports`, a readable table grouped by key.
 - **4** opens the editor below.
 
 ## Interactive editor

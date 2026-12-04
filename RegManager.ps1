@@ -870,24 +870,42 @@ function Show-Printers {
     if ((Read-Host 'Choose').Trim() -match '^s$') { Save-PrinterList $printers }
 }
 
-# Saves the printer list as .csv (opens in Excel) or, with a .txt name, as a plain table.
-function Save-PrinterList($Printers) {
-    $reportDir = Join-Path $scriptDir 'reports'
-    $suggested = Join-Path $reportDir ('printers-{0}-{1}.csv' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmm'))
-    $target = (Read-Host "Save to (.csv or .txt; Enter for $suggested)").Trim().Trim('"')
+$reportDir = Join-Path $scriptDir 'reports'
+
+# Asks where to save a report (default: reports\<name>-<PC>-<time>.<ext>). Returns the path,
+# or $null if the person declined to overwrite an existing file.
+function Read-ReportPath([string]$BaseName, [string]$Extension) {
+    $safe = $BaseName -replace '[\\/:*?"<>|]', '_'
+    $suggested = Join-Path $reportDir ('{0}-{1}-{2}{3}' -f $safe, $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmm'), $Extension)
+    $target = (Read-Host "Save to (Enter for $suggested)").Trim().Trim('"')
     if (-not $target) { $target = $suggested }
     if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $reportDir $target }
-    if (-not [IO.Path]::GetExtension($target)) { $target += '.csv' }
-    if ((Test-Path -LiteralPath $target) -and (Read-Host "$target already exists. Overwrite? [y/N]") -notmatch '^y') { return }
+    if (-not [IO.Path]::GetExtension($target)) { $target += $Extension }
+    if ((Test-Path -LiteralPath $target) -and (Read-Host "$target already exists. Overwrite? [y/N]") -notmatch '^y') { return $null }
 
     $dir = Split-Path -Parent $target
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    if ([IO.Path]::GetExtension($target) -ieq '.txt') {
-        $Printers | Format-Table -AutoSize | Out-String -Width 400 | Set-Content -LiteralPath $target -Encoding UTF8
+    $target
+}
+
+# Writes rows as .csv (opens in Excel) or, for a .txt path, as a plain table.
+function Write-Report($Rows, [string]$Target, [string]$GroupBy) {
+    if ([IO.Path]::GetExtension($Target) -ieq '.txt') {
+        $table = if ($GroupBy) {
+            $Rows | Format-Table -GroupBy $GroupBy -AutoSize -Property ($Rows[0].PSObject.Properties.Name | Where-Object { $_ -ne $GroupBy })
+        }
+        else { $Rows | Format-Table -AutoSize }
+        $table | Out-String -Width 400 | Set-Content -LiteralPath $Target -Encoding UTF8
     }
     else {
-        $Printers | Export-Csv -LiteralPath $target -NoTypeInformation -Encoding UTF8
+        $Rows | Export-Csv -LiteralPath $Target -NoTypeInformation -Encoding UTF8
     }
+}
+
+function Save-PrinterList($Printers) {
+    $target = Read-ReportPath 'printers' '.csv'
+    if (-not $target) { return }
+    Write-Report $Printers $target
     Write-Host "Saved $($Printers.Count) printer(s) to $target" -ForegroundColor Green
 }
 
@@ -901,6 +919,12 @@ function ConvertTo-RegKeyPath([string]$P) {
 function Format-LiveValue($Key, [string]$ValueName) {
     $kind = $Key.GetValueKind($ValueName)
     $v = $Key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    # Text: the data without display quoting, for reports.
+    $text = switch ($kind.ToString()) {
+        { $_ -in 'String', 'ExpandString' } { "$v" }
+        'MultiString' { @($v) -join ' | ' }
+        default { if ($v -is [byte[]]) { @($v | ForEach-Object { $_.ToString('x2') }) -join ',' } else { $null } }
+    }
     $display = switch ($kind.ToString()) {
         { $_ -in 'String', 'ExpandString' } { '"' + $v + '"' }
         'DWord' {
@@ -917,7 +941,49 @@ function Format-LiveValue($Key, [string]$ValueName) {
             else { "$v" }
         }
     }
-    [pscustomobject]@{ Type = $kind.ToString(); Display = $display }
+    if ($null -eq $text) { $text = $display }
+    [pscustomobject]@{ Type = $kind.ToString(); Display = $display; Text = $text }
+}
+
+# One row per value for a live key and all its subkeys (keys without values get one empty row).
+function Get-LiveKeyRows([string]$KeyPath) {
+    $key = Open-RegKey $KeyPath
+    try {
+        $names = @($key.GetValueNames())
+        foreach ($n in $names) {
+            $info = Format-LiveValue $key $n
+            [pscustomobject]@{ Computer = $env:COMPUTERNAME; Key = $KeyPath; Name = (Get-ValueLabel $n); Type = $info.Type; Value = $info.Text }
+        }
+        if (-not $names) { [pscustomobject]@{ Computer = $env:COMPUTERNAME; Key = $KeyPath; Name = ''; Type = ''; Value = '' } }
+        $subkeys = @($key.GetSubKeyNames() | Sort-Object)
+    }
+    finally { $key.Dispose() }
+
+    foreach ($s in $subkeys) {
+        try { Get-LiveKeyRows "$KeyPath\$s" }
+        catch { Write-Warning "Skipped $KeyPath\${s}: $($_.Exception.Message)" }
+    }
+}
+
+function Save-KeyReport([string]$KeyPath, [string]$Extension) {
+    $target = Read-ReportPath ($KeyPath -split '\\')[-1] $Extension
+    if (-not $target) { return }
+    $rows = @(Get-LiveKeyRows $KeyPath)
+    Write-Report $rows $target 'Key'
+    $keyCount = @($rows | Select-Object -ExpandProperty Key -Unique).Count
+    Write-Host "Saved $KeyPath ($keyCount key(s), $(@($rows | Where-Object Name).Count) value(s)) to $target" -ForegroundColor Green
+}
+
+function Save-LiveKey([string]$KeyPath) {
+    Write-Host '  1  .reg file   (can be edited and imported)'
+    Write-Host '  2  CSV         (opens in Excel)'
+    Write-Host '  3  Text'
+    switch ((Read-Host 'Save as (Enter for 1)').Trim()) {
+        { $_ -in '', '1' } { Save-KeyToFile $KeyPath }
+        '2' { Save-KeyReport $KeyPath '.csv' }
+        '3' { Save-KeyReport $KeyPath '.txt' }
+        default { Write-Warning "Unknown choice '$_'." }
+    }
 }
 
 # Saves a live key (with its subkeys) to a new .reg file in the registry folder.
@@ -965,7 +1031,7 @@ function Show-LiveKey {
         finally { $key.Dispose() }
 
         Write-Host ''
-        Write-Host '  <number> open subkey   .. parent key   S save to a .reg file   Enter back' -ForegroundColor DarkGray
+        Write-Host '  <number> open subkey   .. parent key   S save to a file (.reg, .csv, .txt)   Enter back' -ForegroundColor DarkGray
         $choice = (Read-Host 'Choose').Trim()
         if ($choice -eq '') { return }
         elseif ($choice -match '^\d+$' -and [long]$choice -ge 1 -and [long]$choice -le $subkeys.Count) {
@@ -974,7 +1040,7 @@ function Show-LiveKey {
         elseif ($choice -eq '..') {
             if ($keyPath.Contains('\')) { $keyPath = $keyPath.Substring(0, $keyPath.LastIndexOf('\')) }
         }
-        elseif ($choice -match '^s$') { Save-KeyToFile $keyPath }
+        elseif ($choice -match '^s$') { Save-LiveKey $keyPath }
         else { Write-Warning "Unknown choice '$choice'." }
     }
 }
