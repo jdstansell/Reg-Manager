@@ -525,24 +525,28 @@ function Remove-RegKey($Sections, [string]$KeyPath) {
     "Remove key $KeyPath"
 }
 
-function Invoke-Import {
-    if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
-
+# Runs reg import on a .reg file. HKLM needs administrator rights, so without them just the
+# import runs elevated (Windows asks first).
+function Invoke-RegImport([string]$RegPath, [bool]$NeedsAdmin) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($managedRoots -match '^HKEY_LOCAL_MACHINE' -and -not $isAdmin) {
-        # HKLM needs administrator rights: run just the import elevated (Windows asks first).
+    if ($NeedsAdmin -and -not $isAdmin) {
         Write-Host 'Writing to HKLM needs administrator rights. Approve the Windows prompt to continue.'
         try {
-            $proc = Start-Process reg.exe -ArgumentList 'import', "`"$file`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+            $proc = Start-Process reg.exe -ArgumentList 'import', "`"$RegPath`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
         }
         catch { throw "Not imported: administrator rights weren't granted." }
         if ($proc.ExitCode -ne 0) { throw "reg import failed (exit code $($proc.ExitCode))." }
     }
     else {
-        $r = Invoke-Reg import $file
+        $r = Invoke-Reg import $RegPath
         if ($r.ExitCode -ne 0) { throw "reg import failed: $($r.Output)" }
     }
+}
+
+function Invoke-Import {
+    if (-not (Test-Path -LiteralPath $file)) { throw "File not found: $file" }
+    Invoke-RegImport $file ([bool]($managedRoots -match '^HKEY_LOCAL_MACHINE'))
     Write-Host "Imported $file"
 
     # The file now mirrors the registry again (deletion markers drop out).
@@ -943,13 +947,99 @@ function Show-Printers {
 
     Write-Host ''
     Write-Host 'Installed printers:' -ForegroundColor Cyan
-    $printers | Select-Object Name, Driver,
-        @{ n = 'Port'; e = { if ($_.Port.Length -gt 40) { $_.Port.Substring(0, 37) + '...' } else { $_.Port } } },
-        Default, Shared |
-        Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+    $rows = for ($i = 0; $i -lt $printers.Count; $i++) {
+        $p = $printers[$i]
+        [pscustomobject]@{
+            '#'     = $i + 1
+            Name    = $p.Name
+            Driver  = $p.Driver
+            Port    = if ($p.Port.Length -gt 40) { $p.Port.Substring(0, 37) + '...' } else { $p.Port }
+            Default = $p.Default
+            Shared  = $p.Shared
+        }
+    }
+    $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 
-    Write-Host '  S save to a file   Enter back' -ForegroundColor DarkGray
-    if ((Read-Host 'Choose').Trim() -match '^s$') { Save-PrinterList $printers }
+    Write-Host '  A assign a printer to a registry value   S save to a file   Enter back' -ForegroundColor DarkGray
+    switch -Regex ((Read-Host 'Choose').Trim()) {
+        '^a$' { Set-PrinterValue $printers }
+        '^s$' { Save-PrinterList $printers }
+    }
+}
+
+# Value names that take a printer (they match a 'Printers' picker in the config).
+function Test-PrinterValueName([string]$ValueName) {
+    $ValueName -and (Get-PickerSource $ValueName) -eq 'Printers'
+}
+
+# Writes an installed printer into a value of a key you pick, and imports it straight away.
+function Set-PrinterValue($Printers) {
+    $answer = (Read-Host 'Printer number').Trim()
+    if ($answer -notmatch '^\d+$' -or [long]$answer -lt 1 -or [long]$answer -gt $Printers.Count) {
+        if ($answer) { Write-Warning "There is no printer $answer." }
+        return
+    }
+    $printer = $Printers[[int]$answer - 1].Name
+
+    $keyPath = Read-KeyChoice
+    if (-not $keyPath) { return }
+    $onPC = Test-Path -LiteralPath "Registry::$keyPath"
+
+    # Printer values: from the live key, else from the working file's copy of it, else the
+    # printer value names anywhere in the working file (the same program's other key).
+    $sections = @(try { ConvertFrom-RegText (Read-RegFile $file) $file } catch { })
+    $saved = @($sections | Where-Object { -not $_.Delete -and $_.Path -ieq $keyPath } |
+        ForEach-Object { $_.Entries } | Where-Object { $null -ne $_.Name } | ForEach-Object { $_.Name })
+    $live = @{}
+    if ($onPC) {
+        $k = Open-RegKey $keyPath
+        try { foreach ($n in $k.GetValueNames()) { $live[$n] = "$($k.GetValue($n))" } } finally { $k.Dispose() }
+    }
+    $names = @(@($live.Keys) + $saved | Where-Object { Test-PrinterValueName $_ } | Sort-Object -Unique)
+    if (-not $names) {
+        $names = @($sections | ForEach-Object { $_.Entries } | Where-Object { Test-PrinterValueName $_.Name } |
+            ForEach-Object { $_.Name } | Sort-Object -Unique)
+    }
+
+    Write-Host ''
+    Write-Host "[$keyPath]" -ForegroundColor Cyan
+    if (-not $onPC) { Write-Host "  Not on this PC yet; importing will create it." -ForegroundColor DarkYellow }
+    $width = ($names | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $current = if ($live.ContainsKey($names[$i])) { '"' + $live[$names[$i]] + '"' } else { '' }
+        Write-Host ('  {0,3}  {1}  {2}' -f ($i + 1), $names[$i].PadRight($width), $current)
+    }
+    Write-Host '    N  another value name'
+    $pick = (Read-Host "Value to set to '$printer' (Enter to go back)").Trim()
+    $valueName = if ($pick -match '^\d+$' -and [long]$pick -ge 1 -and [long]$pick -le $names.Count) { $names[[int]$pick - 1] }
+                 elseif ($pick -match '^n$') { (Read-Host 'Value name').Trim() }
+                 elseif ($pick) { Write-Warning "There is no value $pick."; $null }
+    if (-not $valueName) { return }
+
+    if ((Read-Host "Set $valueName to '$printer' in this PC's registry? [Y/n]") -match '^n') { return }
+
+    # Import just this one value.
+    $entry = Format-RegEntry $valueName 'String' @($printer)
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "RegManager-printer-$PID.reg"
+    try {
+        Write-RegFile $tmp ("Windows Registry Editor Version 5.00`r`n`r`n[$keyPath]`r`n$entry`r`n")
+        Invoke-RegImport $tmp ($keyPath -match '^HKEY_LOCAL_MACHINE')
+    }
+    finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+    $change = "Set $keyPath\$valueName (String) = $printer"
+    Write-Host "Done: $change" -ForegroundColor Green
+
+    # Keep the working file in step when it holds this key.
+    if ($managedRoots | Where-Object { Test-UnderPath $keyPath $_ }) {
+        $doc = Read-RegDocument
+        [void](Set-RegValue $doc $keyPath $valueName 'String' @($printer))
+        Write-RegDocument $doc
+        Write-Host "Also saved to $(Split-Path -Leaf $file)."
+        if (-not $script:openedFrom -and (Read-Host 'Commit the file to git? [y/N]') -match '^y') {
+            if (-not $Push) { $script:Push = (Read-Host 'Push to GitHub as well? [y/N]') -match '^y' }
+            Invoke-GitSync $change
+        }
+    }
 }
 
 $reportDir = Join-Path $scriptDir 'reports'
@@ -1100,9 +1190,9 @@ function Show-SavedKey([string]$KeyPath) {
     Read-Host 'Enter to go back' | Out-Null
 }
 
-# Reads a key from this PC's registry; lets you open subkeys and save the key to a .reg file.
-function Show-LiveKey {
-    # ViewKeys from the config, then the working file's keys, without duplicates.
+# Lists ViewKeys from the config, then the working file's keys, and asks for one by number (or
+# a typed key). Returns the full key path, or $null for Enter.
+function Read-KeyChoice {
     $choices = New-Object System.Collections.Generic.List[string]
     foreach ($k in @(@($config.ViewKeys) + @($keys) | Where-Object { $_ })) {
         $full = ConvertTo-RegKeyPath $k
@@ -1117,12 +1207,19 @@ function Show-LiveKey {
         Write-Host $note -ForegroundColor DarkYellow
     }
     $answer = (Read-Host 'Number, or type another key (Enter to go back)').Trim()
-    if (-not $answer) { return }
+    if (-not $answer) { return $null }
     $keyPath = if ($answer -match '^\d+$' -and [long]$answer -ge 1 -and [long]$answer -le $choices.Count) {
         $choices[[int]$answer - 1]
     }
     else { ConvertTo-RegKeyPath $answer }
     if (-not $keyPath) { throw "'$answer' isn't a number in the list or a key starting with a hive such as HKLM, HKCU or HKEY_LOCAL_MACHINE." }
+    $keyPath
+}
+
+# Reads a key from this PC's registry; lets you open subkeys and save the key to a .reg file.
+function Show-LiveKey {
+    $keyPath = Read-KeyChoice
+    if (-not $keyPath) { return }
 
     while ($true) {
         if (-not (Test-Path -LiteralPath "Registry::$keyPath")) {

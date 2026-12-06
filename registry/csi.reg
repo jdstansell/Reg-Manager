@@ -3,7 +3,7 @@ Windows Registry Editor Version 5.00
 [HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Computer Systems, Inc\County Recorder System]
 "TwainSource"=dword:ffffffff
 "ReceiptPrinter"=""
-"LabelPrinter"=""
+"LabelPrinter"="Microsoft Print to PDF"
 "CheckPrinter"=""
 "EndorsePrinter"=""
 "LabelPrinterType"=""
