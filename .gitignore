@@ -1,2 +1,5 @@
 registry/backups/
 reports/
+
+# Built by build-exe.ps1; rebuild instead of committing
+RegManager.exe

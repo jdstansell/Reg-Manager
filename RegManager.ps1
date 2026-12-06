@@ -79,7 +79,9 @@ $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------- configuration
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+# Built as RegManager.exe (build-exe.ps1) there is no script path, so use the .exe's folder.
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot }
+             else { Split-Path -Parent ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) }
 if (-not $ConfigPath) { $ConfigPath = Join-Path $scriptDir 'regmanager.json' }
 
 $config = [pscustomobject]@{
